@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tampiloka-identity",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "BETTER_AUTH_URL": "https://auth.tampiloka.site",
+    "LOGIN_PAGE_URL": "https://tampiloka.site/auth/sign-in",
+    "CONSENT_PAGE_URL": "https://tampiloka.site/auth/consent"
+  }
+}

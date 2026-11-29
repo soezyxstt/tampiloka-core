@@ -1,0 +1,33 @@
+{
+  "name": "@tampiloka/identity",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/node.ts",
+    "dev:worker": "wrangler dev",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@better-auth/oauth-provider": "1.7.15",
+    "@hono/node-server": "^1.14.1",
+    "@libsql/client": "^0.15.15",
+    "@tampiloka/contracts": "workspace:*",
+    "better-auth": "1.7.15",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.7.10",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250426.0",
+    "@types/node": "^22.15.0",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.14.0"
+  }
+}

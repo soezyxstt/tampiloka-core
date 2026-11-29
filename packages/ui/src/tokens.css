@@ -1,0 +1,10 @@
+:root {
+  --tampiloka-bg: #fafaf9;
+  --tampiloka-surface: #ffffff;
+  --tampiloka-fg: #18181b;
+  --tampiloka-muted: #71717a;
+  --tampiloka-border: #e4e4e7;
+  --tampiloka-accent: #18181b;
+  --tampiloka-accent-fg: #ffffff;
+  --tampiloka-radius: 0.75rem;
+}
