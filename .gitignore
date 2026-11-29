@@ -1,0 +1,14 @@
+node_modules/
+.pnpm-store/
+.turbo/
+dist/
+build/
+.next/
+.open-next/
+.wrangler/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
+target/
