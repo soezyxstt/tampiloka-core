@@ -31,7 +31,6 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
     secret: options.secret,
     baseURL: options.baseURL,
     trustedOrigins: options.trustedOrigins ?? [],
-    disabledPaths: ["/token"],
     emailAndPassword: {
       enabled: true,
     },

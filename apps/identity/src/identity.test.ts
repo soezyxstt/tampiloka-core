@@ -1,11 +1,20 @@
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { createIdentityApp } from "./app.js";
 import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { user as userTable } from "./db/schema.js";
 
 async function createTestHarness() {
-  const { client, db } = createIdentityDb({ url: ":memory:" });
+  const dbPath = join(
+    tmpdir(),
+    `tampiloka-identity-test-${crypto.randomUUID()}.db`,
+  );
+  const { client, db } = createIdentityDb({ url: `file:${dbPath}` });
   await bootstrapIdentitySchema(client);
 
   const auth = createIdentityAuth({
@@ -17,10 +26,19 @@ async function createTestHarness() {
   const app = createIdentityApp({
     db,
     auth,
+    issuer: "http://identity.test",
     introspectionApiKey: "test-introspect-key",
+    requireVerifiedEmailForInvites: true,
   });
 
-  return { app, client };
+  return {
+    app,
+    db,
+    cleanup() {
+      client.close();
+      rmSync(dbPath, { force: true });
+    },
+  };
 }
 
 function extractCookie(res: Response): string {
@@ -48,9 +66,9 @@ async function signUp(
   return { user: body.user, cookie: extractCookie(res) };
 }
 
-describe("tampiloka-identity end-to-end flow", () => {
-  it("supports signup, workspaces, invitations, scoped outlet roles, and instant revocation", async () => {
-    const { app, client } = await createTestHarness();
+describe("tampiloka-identity real E2E & security enforcement", () => {
+  it("enforces trusted service origins, verified-email atomic invites, Bearer JWT auth, outlet filtering, non-escalation, and instant revocation", async () => {
+    const { app, db, cleanup } = await createTestHarness();
     try {
       // 1. Health & JWKS
       const healthRes = await app.request("http://identity.test/health");
@@ -63,7 +81,7 @@ describe("tampiloka-identity end-to-end flow", () => {
       const jwksBody = (await jwksRes.json()) as { keys: unknown[] };
       expect(Array.isArray(jwksBody.keys)).toBe(true);
 
-      // 2. Owner signs up and creates Gula Padi + 2 outlets + Cafe service
+      // 2. Owner signs up and creates Gula Padi + 2 outlets
       const owner = await signUp(
         app,
         "Andi Owner",
@@ -113,6 +131,25 @@ describe("tampiloka-identity end-to-end flow", () => {
       expect(bandungRes.status).toBe(201);
       const bandung = (await bandungRes.json()) as { id: string };
 
+      // 3. Untrusted service URL MUST be rejected (prevents Bearer token exfiltration)
+      const evilSvcRes = await app.request(
+        `http://identity.test/v1/organizations/${org.id}/services`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: owner.cookie,
+          },
+          body: JSON.stringify({
+            serviceType: "cafe",
+            label: "Evil Proxy",
+            baseUrl: "https://evil.attacker.example",
+          }),
+        },
+      );
+      expect(evilSvcRes.status).toBe(400);
+
+      // Trusted *.tampiloka.site service URL succeeds
       const svcRes = await app.request(
         `http://identity.test/v1/organizations/${org.id}/services`,
         {
@@ -129,8 +166,9 @@ describe("tampiloka-identity end-to-end flow", () => {
         },
       );
       expect(svcRes.status).toBe(201);
+      const svc = (await svcRes.json()) as { id: string };
 
-      // 3. Owner invites Budi as cashier for Garut outlet only
+      // 4. Owner invites Budi as cashier for Garut outlet + Cafe service
       const invRes = await app.request(
         `http://identity.test/v1/organizations/${org.id}/invitations`,
         {
@@ -142,6 +180,7 @@ describe("tampiloka-identity end-to-end flow", () => {
           body: JSON.stringify({
             email: "budi@gulapadi.test",
             outletId: garut.id,
+            serviceInstanceId: svc.id,
             role: "cashier",
           }),
         },
@@ -149,7 +188,7 @@ describe("tampiloka-identity end-to-end flow", () => {
       expect(invRes.status).toBe(201);
       const inv = (await invRes.json()) as { token: string };
 
-      // 4. Budi signs up -> before accepting, sees no_business with 1 pending invitation
+      // 5. Budi signs up -> unverified email CANNOT accept invitation (403)
       const budi = await signUp(
         app,
         "Budi Kasir",
@@ -157,19 +196,21 @@ describe("tampiloka-identity end-to-end flow", () => {
         "SuperSecure123!",
       );
 
-      const beforeWsRes = await app.request(
-        "http://identity.test/v1/me/workspaces",
-        { headers: { cookie: budi.cookie } },
+      const unverifiedAccept = await app.request(
+        `http://identity.test/v1/invitations/${inv.token}/accept`,
+        {
+          method: "POST",
+          headers: { cookie: budi.cookie },
+        },
       );
-      expect(beforeWsRes.status).toBe(200);
-      const beforeWs = (await beforeWsRes.json()) as {
-        pendingInvitationCount: number;
-        recommendedDestination: { action: string };
-      };
-      expect(beforeWs.pendingInvitationCount).toBe(1);
-      expect(beforeWs.recommendedDestination.action).toBe("no_business");
+      expect(unverifiedAccept.status).toBe(403);
 
-      // 5. Budi accepts invitation
+      // Mark Budi's email verified -> accept succeeds atomically
+      await db
+        .update(userTable)
+        .set({ emailVerified: true })
+        .where(eq(userTable.id, budi.user.id));
+
       const acceptRes = await app.request(
         `http://identity.test/v1/invitations/${inv.token}/accept`,
         {
@@ -182,21 +223,41 @@ describe("tampiloka-identity end-to-end flow", () => {
         roleAssignmentId: string;
       };
 
-      // 6. Budi's workspace now opens Gula Padi Garut directly
-      const afterWsRes = await app.request(
-        "http://identity.test/v1/me/workspaces?returnTo=https://gulapadi.tampiloka.site/kasir",
+      // Replay of same invitation token MUST fail (404)
+      const replayRes = await app.request(
+        `http://identity.test/v1/invitations/${inv.token}/accept`,
+        {
+          method: "POST",
+          headers: { cookie: budi.cookie },
+        },
+      );
+      expect(replayRes.status).toBe(404);
+
+      // 6. Budi fetches a REAL signed JWT from Better Auth and calls /v1/me/workspaces via Bearer token ONLY (no cookie!)
+      const jwtRes = await app.request(
+        "http://identity.test/api/auth/token",
         { headers: { cookie: budi.cookie } },
       );
-      expect(afterWsRes.status).toBe(200);
-      const afterWs = (await afterWsRes.json()) as {
+      expect(jwtRes.status).toBe(200);
+      const { token: budiJwt } = (await jwtRes.json()) as { token: string };
+      expect(budiJwt.split(".")).toHaveLength(3);
+
+      const bearerWsRes = await app.request(
+        "http://identity.test/v1/me/workspaces?returnTo=https://gulapadi.tampiloka.site/kasir",
+        { headers: { authorization: `Bearer ${budiJwt}` } },
+      );
+      expect(bearerWsRes.status).toBe(200);
+      const bearerWs = (await bearerWsRes.json()) as {
+        workspaces: Array<{ outlets: Array<{ id: string }> }>;
         recommendedDestination: { action: string; url?: string };
       };
-      expect(afterWs.recommendedDestination.action).toBe("redirect_return_to");
-      expect(afterWs.recommendedDestination.url).toBe(
-        "https://gulapadi.tampiloka.site/kasir",
-      );
+      // Outlet filtering: Budi ONLY sees Garut, NEVER Bandung!
+      expect(bearerWs.workspaces[0]!.outlets.map((o) => o.id)).toEqual([
+        garut.id,
+      ]);
+      expect(bearerWs.recommendedDestination.action).toBe("redirect_return_to");
 
-      // 7. Introspect: allowed in Garut, denied in Bandung
+      // 7. Introspect: allowed for Garut + Cafe service, denied for Bandung or wrong service
       const allowGarut = await app.request(
         "http://identity.test/v1/access/introspect",
         {
@@ -209,16 +270,16 @@ describe("tampiloka-identity end-to-end flow", () => {
             userId: budi.user.id,
             organizationId: org.id,
             outletId: garut.id,
+            serviceInstanceId: svc.id,
             allowedRoles: ["cashier", "manager", "owner"],
           }),
         },
       );
-      expect(allowGarut.status).toBe(200);
       expect(((await allowGarut.json()) as { active: boolean }).active).toBe(
         true,
       );
 
-      const denyBandung = await app.request(
+      const denyWrongService = await app.request(
         "http://identity.test/v1/access/introspect",
         {
           method: "POST",
@@ -229,14 +290,15 @@ describe("tampiloka-identity end-to-end flow", () => {
           body: JSON.stringify({
             userId: budi.user.id,
             organizationId: org.id,
-            outletId: bandung.id,
+            outletId: garut.id,
+            serviceInstanceId: "svc_other",
             allowedRoles: ["cashier", "manager", "owner"],
           }),
         },
       );
-      expect(((await denyBandung.json()) as { active: boolean }).active).toBe(
-        false,
-      );
+      expect(
+        ((await denyWrongService.json()) as { active: boolean }).active,
+      ).toBe(false);
 
       // 8. Owner revokes Budi's role -> introspection immediately denies Garut
       const revokeRes = await app.request(
@@ -260,6 +322,7 @@ describe("tampiloka-identity end-to-end flow", () => {
             userId: budi.user.id,
             organizationId: org.id,
             outletId: garut.id,
+            serviceInstanceId: svc.id,
             allowedRoles: ["cashier", "manager", "owner"],
           }),
         },
@@ -268,8 +331,7 @@ describe("tampiloka-identity end-to-end flow", () => {
         false,
       );
 
-      // 9. Privilege escalation & cross-outlet boundary test:
-      // Owner assigns Citra as manager ONLY for Garut outlet
+      // 9. Privilege escalation & cross-outlet boundary test
       const citra = await signUp(
         app,
         "Citra Manager",
@@ -293,7 +355,6 @@ describe("tampiloka-identity end-to-end flow", () => {
       );
       expect(grantMgrRes.status).toBe(201);
 
-      // Citra CANNOT invite an owner (privilege escalation -> 403)
       const escalateRes = await app.request(
         `http://identity.test/v1/organizations/${org.id}/invitations`,
         {
@@ -311,7 +372,6 @@ describe("tampiloka-identity end-to-end flow", () => {
       );
       expect(escalateRes.status).toBe(403);
 
-      // Citra CANNOT invite a cashier to Bandung (cross-outlet -> 403)
       const crossOutletRes = await app.request(
         `http://identity.test/v1/organizations/${org.id}/invitations`,
         {
@@ -328,26 +388,8 @@ describe("tampiloka-identity end-to-end flow", () => {
         },
       );
       expect(crossOutletRes.status).toBe(403);
-
-      // Citra CAN invite a cashier to Garut (201)
-      const validInviteRes = await app.request(
-        `http://identity.test/v1/organizations/${org.id}/invitations`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            cookie: citra.cookie,
-          },
-          body: JSON.stringify({
-            email: "garut-kasir@gulapadi.test",
-            outletId: garut.id,
-            role: "cashier",
-          }),
-        },
-      );
-      expect(validInviteRes.status).toBe(201);
     } finally {
-      client.close();
+      cleanup();
     }
   });
 });

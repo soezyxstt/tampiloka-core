@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { and, eq, inArray, isNull } from "drizzle-orm";
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   AccessIntrospectRequestSchema,
   CreateInvitationInputSchema,
@@ -29,13 +30,23 @@ import {
   outlets,
   roleAssignments,
   serviceInstances,
+  user as userTable,
 } from "./db/schema.js";
 
 export interface CreateIdentityAppOptions {
   db: IdentityDb;
   auth: IdentityAuth;
+  issuer?: string;
   trustedOrigins?: string[];
+  /**
+   * Allowed origins/host patterns for `service_instances.baseUrl` registration.
+   * Prevents untrusted external servers from being registered as Tampiloka services
+   * that would receive Bearer tokens from native/web clients.
+   */
+  trustedServiceOrigins?: string[];
   introspectionApiKey?: string;
+  /** Require verified email before accepting invitations (defaults to true). */
+  requireVerifiedEmailForInvites?: boolean;
 }
 
 function generateId(prefix: string): string {
@@ -65,8 +76,49 @@ function mapRoleRow(
   };
 }
 
+export function isTrustedServiceUrl(
+  rawUrl: string,
+  allowedOrigins?: string[],
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return false;
+  }
+
+  // If explicit allowlist is provided, require exact origin match or subdomain match (*.tampiloka.site)
+  const rules =
+    allowedOrigins && allowedOrigins.length > 0
+      ? allowedOrigins
+      : ["https://*.tampiloka.site", "http://127.0.0.1:*", "http://localhost:*"];
+
+  for (const rule of rules) {
+    if (rule === parsed.origin) return true;
+    if (rule.startsWith("https://*.")) {
+      const suffix = rule.slice("https://*".length); // e.g. ".tampiloka.site"
+      if (parsed.protocol === "https:" && parsed.hostname.endsWith(suffix)) {
+        return true;
+      }
+    }
+    if (rule.endsWith(":*")) {
+      const prefix = rule.slice(0, -2);
+      if (`${parsed.protocol}//${parsed.hostname}` === prefix) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function createIdentityApp(options: CreateIdentityAppOptions) {
   const { db, auth } = options;
+  const requireVerifiedEmailForInvites =
+    options.requireVerifiedEmailForInvites ?? true;
   const app = new Hono();
 
   app.use(
@@ -107,10 +159,68 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)
   app.all("/api/auth/*", (c) => auth.handler(c.req.raw));
 
-  async function requireSession(headers: Headers) {
-    const session = await auth.api.getSession({ headers });
+  /**
+   * Authenticates caller via EITHER:
+   * 1. Cookie session (`auth.api.getSession`), OR
+   * 2. OAuth / JWT `Authorization: Bearer <jwt>` verified against Better Auth's live JWKS!
+   */
+  async function requireAuthenticatedUser(req: Request): Promise<{
+    user: {
+      id: string;
+      email: string;
+      name: string;
+      image: string | null;
+      emailVerified: boolean;
+    };
+  } | null> {
+    // 1. Check Bearer JWT first if present
+    const authHeader = req.headers.get("authorization");
+    if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+      try {
+        const jwksUrl = new URL("/api/auth/jwks", req.url);
+        const jwksRes = await auth.handler(
+          new Request(jwksUrl.toString(), { method: "GET" }),
+        );
+        if (!jwksRes.ok) return null;
+        const jwks = (await jwksRes.json()) as JSONWebKeySet;
+        const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
+          issuer: options.issuer,
+        });
+        if (typeof payload.sub !== "string" || !payload.sub) return null;
+
+        const [dbUser] = await db
+          .select()
+          .from(userTable)
+          .where(eq(userTable.id, payload.sub));
+        if (!dbUser) return null;
+
+        return {
+          user: {
+            id: dbUser.id,
+            email: dbUser.email,
+            name: dbUser.name,
+            image: dbUser.image ?? null,
+            emailVerified: Boolean(dbUser.emailVerified),
+          },
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    // 2. Fallback to Better Auth cookie session
+    const session = await auth.api.getSession({ headers: req.headers });
     if (!session?.user) return null;
-    return session;
+    return {
+      user: {
+        id: session.user.id,
+        email: session.user.email,
+        name: session.user.name,
+        image: session.user.image ?? null,
+        emailVerified: Boolean(session.user.emailVerified),
+      },
+    };
   }
 
   async function getUserRoleAssignments(
@@ -135,14 +245,15 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   }
 
   // -------------------------------------------------------------------------
-  // GET /v1/me/workspaces
+  // GET /v1/me/workspaces (supports BOTH cookie session & OAuth Bearer JWT)
+  // Filters organizations, outlets, and services by active status & effective permissions
   // -------------------------------------------------------------------------
   app.get("/v1/me/workspaces", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
-    const userId = session.user.id;
-    const userEmail = session.user.email.toLowerCase();
+    const userId = authCtx.user.id;
+    const userEmail = authCtx.user.email.toLowerCase();
 
     const [userAssignments, pendingInvites] = await Promise.all([
       getUserRoleAssignments(userId),
@@ -183,12 +294,31 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       ]);
 
       workspaces = orgRows
+        .filter((org) => org.status === "active")
         .map((org): WorkspaceEntry | null => {
           const orgRoles = activeAssignments.filter(
             (a) => a.organizationId === org.id,
           );
           const primaryRole = getPrimaryRoleForOrganization(orgRoles, org.id);
           if (!primaryRole) return null;
+
+          const hasOrgWideOutletAccess = orgRoles.some(
+            (r) => r.outletId === null,
+          );
+          const permittedOutletIds = new Set(
+            orgRoles
+              .map((r) => r.outletId)
+              .filter((id): id is string => id !== null),
+          );
+
+          const hasAllServiceAccess = orgRoles.some(
+            (r) => r.serviceInstanceId === null,
+          );
+          const permittedServiceIds = new Set(
+            orgRoles
+              .map((r) => r.serviceInstanceId)
+              .filter((id): id is string => id !== null),
+          );
 
           return {
             organization: {
@@ -200,7 +330,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
               createdAt: org.createdAt,
             },
             outlets: outletRows
-              .filter((o) => o.organizationId === org.id)
+              .filter(
+                (o) =>
+                  o.organizationId === org.id &&
+                  o.status === "active" &&
+                  (hasOrgWideOutletAccess || permittedOutletIds.has(o.id)),
+              )
               .map((o) => ({
                 id: o.id,
                 organizationId: o.organizationId,
@@ -210,7 +345,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
                 status: o.status as EntityStatus,
               })),
             services: serviceRows
-              .filter((s) => s.organizationId === org.id)
+              .filter(
+                (s) =>
+                  s.organizationId === org.id &&
+                  s.status === "active" &&
+                  (hasAllServiceAccess || permittedServiceIds.has(s.id)),
+              )
               .map((s) => ({
                 id: s.id,
                 organizationId: s.organizationId,
@@ -225,7 +365,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
               })),
             roles: orgRoles,
             primaryRole,
-          } satisfies WorkspaceEntry;
+          };
         })
         .filter((w): w is WorkspaceEntry => w !== null);
     }
@@ -253,13 +393,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     });
 
     const payload: WorkspaceContext = {
-      user: {
-        id: session.user.id,
-        email: session.user.email,
-        name: session.user.name,
-        image: session.user.image ?? null,
-        emailVerified: Boolean(session.user.emailVerified),
-      },
+      user: authCtx.user,
       workspaces,
       pendingInvitationCount: validPendingInvites.length,
       recommendedDestination,
@@ -272,8 +406,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/organizations
   // -------------------------------------------------------------------------
   app.post("/v1/organizations", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const parsed = CreateOrganizationInputSchema.safeParse(
       await c.req.json().catch(() => null),
@@ -287,36 +421,38 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const orgId = generateId("org");
-
-    await db.insert(organizations).values({
-      id: orgId,
-      slug: parsed.data.slug,
-      name: parsed.data.name,
-      logoUrl: parsed.data.logoUrl ?? null,
-      status: "active",
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await db.insert(memberships).values({
-      id: generateId("mem"),
-      organizationId: orgId,
-      userId: session.user.id,
-      status: "active",
-      createdAt: now,
-    });
-
     const roleId = generateId("role");
-    await db.insert(roleAssignments).values({
-      id: roleId,
-      userId: session.user.id,
-      organizationId: orgId,
-      outletId: null,
-      serviceInstanceId: null,
-      role: "owner",
-      permissionsJson: "[]",
-      createdAt: now,
-      revokedAt: null,
+
+    await db.transaction(async (tx) => {
+      await tx.insert(organizations).values({
+        id: orgId,
+        slug: parsed.data.slug,
+        name: parsed.data.name,
+        logoUrl: parsed.data.logoUrl ?? null,
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await tx.insert(memberships).values({
+        id: generateId("mem"),
+        organizationId: orgId,
+        userId: authCtx.user.id,
+        status: "active",
+        createdAt: now,
+      });
+
+      await tx.insert(roleAssignments).values({
+        id: roleId,
+        userId: authCtx.user.id,
+        organizationId: orgId,
+        outletId: null,
+        serviceInstanceId: null,
+        role: "owner",
+        permissionsJson: "[]",
+        createdAt: now,
+        revokedAt: null,
+      });
     });
 
     return c.json(
@@ -337,11 +473,11 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/organizations/:orgId/outlets
   // -------------------------------------------------------------------------
   app.post("/v1/organizations/:orgId/outlets", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const orgId = c.req.param("orgId");
-    const assignments = await getUserRoleAssignments(session.user.id, orgId);
+    const assignments = await getUserRoleAssignments(authCtx.user.id, orgId);
     const access = evaluateRoleAccess({
       assignments,
       organizationId: orgId,
@@ -386,14 +522,14 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   });
 
   // -------------------------------------------------------------------------
-  // POST /v1/organizations/:orgId/services
+  // POST /v1/organizations/:orgId/services (restricted to trusted origins!)
   // -------------------------------------------------------------------------
   app.post("/v1/organizations/:orgId/services", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const orgId = c.req.param("orgId");
-    const assignments = await getUserRoleAssignments(session.user.id, orgId);
+    const assignments = await getUserRoleAssignments(authCtx.user.id, orgId);
     const access = evaluateRoleAccess({
       assignments,
       organizationId: orgId,
@@ -408,6 +544,17 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     if (!parsed.success) {
       return c.json(
         { error: "VALIDATION_ERROR", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    if (!isTrustedServiceUrl(parsed.data.baseUrl, options.trustedServiceOrigins)) {
+      return c.json(
+        {
+          error: "UNTRUSTED_SERVICE_ORIGIN",
+          message:
+            "URL layanan harus berasal dari domain Tampiloka yang diizinkan.",
+        },
         400,
       );
     }
@@ -443,8 +590,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/organizations/:orgId/invitations
   // -------------------------------------------------------------------------
   app.post("/v1/organizations/:orgId/invitations", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const parsed = CreateInvitationInputSchema.safeParse(
       await c.req.json().catch(() => null),
@@ -457,7 +604,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     }
 
     const orgId = c.req.param("orgId");
-    const assignments = await getUserRoleAssignments(session.user.id, orgId);
+    const assignments = await getUserRoleAssignments(authCtx.user.id, orgId);
     const grant = evaluateRoleGrantPermission({
       actorAssignments: assignments,
       organizationId: orgId,
@@ -484,7 +631,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       serviceInstanceId: parsed.data.serviceInstanceId ?? null,
       role: parsed.data.role,
       token,
-      invitedByUserId: session.user.id,
+      invitedByUserId: authCtx.user.id,
       expiresAt,
       acceptedAt: null,
       revokedAt: null,
@@ -506,67 +653,94 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   });
 
   // -------------------------------------------------------------------------
-  // POST /v1/invitations/:token/accept
+  // POST /v1/invitations/:token/accept (requires verified email + atomic tx)
   // -------------------------------------------------------------------------
   app.post("/v1/invitations/:token/accept", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
+
+    if (requireVerifiedEmailForInvites && !authCtx.user.emailVerified) {
+      return c.json(
+        {
+          error: "EMAIL_NOT_VERIFIED",
+          message: "Verifikasi email diperlukan sebelum menerima undangan.",
+        },
+        403,
+      );
+    }
 
     const token = c.req.param("token");
-    const [inv] = await db
-      .select()
-      .from(invitations)
-      .where(eq(invitations.token, token));
-
-    if (!inv || inv.revokedAt || inv.acceptedAt) {
-      return c.json({ error: "INVITATION_INVALID" }, 404);
-    }
-
-    if (inv.expiresAt <= new Date().toISOString()) {
-      return c.json({ error: "INVITATION_EXPIRED" }, 410);
-    }
-
-    if (inv.email.toLowerCase() !== session.user.email.toLowerCase()) {
-      return c.json({ error: "INVITATION_EMAIL_MISMATCH" }, 403);
-    }
-
     const now = new Date().toISOString();
 
-    await db
-      .insert(memberships)
-      .values({
-        id: generateId("mem"),
-        organizationId: inv.organizationId,
-        userId: session.user.id,
-        status: "active",
-        createdAt: now,
-      })
-      .onConflictDoNothing();
+    const outcome = await db.transaction(async (tx) => {
+      const [inv] = await tx
+        .select()
+        .from(invitations)
+        .where(eq(invitations.token, token));
 
-    const roleId = generateId("role");
-    await db.insert(roleAssignments).values({
-      id: roleId,
-      userId: session.user.id,
-      organizationId: inv.organizationId,
-      outletId: inv.outletId ?? null,
-      serviceInstanceId: inv.serviceInstanceId ?? null,
-      role: inv.role,
-      permissionsJson: "[]",
-      createdAt: now,
-      revokedAt: null,
+      if (!inv || inv.revokedAt || inv.acceptedAt) {
+        return { error: "INVITATION_INVALID" as const, status: 404 as const };
+      }
+
+      if (inv.expiresAt <= now) {
+        return { error: "INVITATION_EXPIRED" as const, status: 410 as const };
+      }
+
+      if (inv.email.toLowerCase() !== authCtx.user.email.toLowerCase()) {
+        return {
+          error: "INVITATION_EMAIL_MISMATCH" as const,
+          status: 403 as const,
+        };
+      }
+
+      await tx
+        .insert(memberships)
+        .values({
+          id: generateId("mem"),
+          organizationId: inv.organizationId,
+          userId: authCtx.user.id,
+          status: "active",
+          createdAt: now,
+        })
+        .onConflictDoNothing();
+
+      const roleId = generateId("role");
+      await tx.insert(roleAssignments).values({
+        id: roleId,
+        userId: authCtx.user.id,
+        organizationId: inv.organizationId,
+        outletId: inv.outletId ?? null,
+        serviceInstanceId: inv.serviceInstanceId ?? null,
+        role: inv.role,
+        permissionsJson: "[]",
+        createdAt: now,
+        revokedAt: null,
+      });
+
+      await tx
+        .update(invitations)
+        .set({ acceptedAt: now })
+        .where(eq(invitations.id, inv.id));
+
+      return {
+        ok: true as const,
+        organizationId: inv.organizationId,
+        outletId: inv.outletId ?? null,
+        roleAssignmentId: roleId,
+        role: inv.role,
+      };
     });
 
-    await db
-      .update(invitations)
-      .set({ acceptedAt: now })
-      .where(eq(invitations.id, inv.id));
+    if ("error" in outcome) {
+      return c.json({ error: outcome.error }, outcome.status);
+    }
 
     return c.json({
       accepted: true,
-      organizationId: inv.organizationId,
-      outletId: inv.outletId ?? null,
-      roleAssignmentId: roleId,
-      role: inv.role,
+      organizationId: outcome.organizationId,
+      outletId: outcome.outletId,
+      roleAssignmentId: outcome.roleAssignmentId,
+      role: outcome.role,
     });
   });
 
@@ -574,8 +748,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/organizations/:orgId/role-assignments
   // -------------------------------------------------------------------------
   app.post("/v1/organizations/:orgId/role-assignments", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const parsed = CreateRoleAssignmentInputSchema.safeParse(
       await c.req.json().catch(() => null),
@@ -589,7 +763,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const orgId = c.req.param("orgId");
     const callerAssignments = await getUserRoleAssignments(
-      session.user.id,
+      authCtx.user.id,
       orgId,
     );
     const grant = evaluateRoleGrantPermission({
@@ -606,27 +780,29 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const now = new Date().toISOString();
     const roleId = generateId("role");
 
-    await db
-      .insert(memberships)
-      .values({
-        id: generateId("mem"),
-        organizationId: orgId,
-        userId: parsed.data.userId,
-        status: "active",
-        createdAt: now,
-      })
-      .onConflictDoNothing();
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(memberships)
+        .values({
+          id: generateId("mem"),
+          organizationId: orgId,
+          userId: parsed.data.userId,
+          status: "active",
+          createdAt: now,
+        })
+        .onConflictDoNothing();
 
-    await db.insert(roleAssignments).values({
-      id: roleId,
-      userId: parsed.data.userId,
-      organizationId: orgId,
-      outletId: parsed.data.outletId ?? null,
-      serviceInstanceId: parsed.data.serviceInstanceId ?? null,
-      role: parsed.data.role,
-      permissionsJson: JSON.stringify(parsed.data.permissions ?? []),
-      createdAt: now,
-      revokedAt: null,
+      await tx.insert(roleAssignments).values({
+        id: roleId,
+        userId: parsed.data.userId,
+        organizationId: orgId,
+        outletId: parsed.data.outletId ?? null,
+        serviceInstanceId: parsed.data.serviceInstanceId ?? null,
+        role: parsed.data.role,
+        permissionsJson: JSON.stringify(parsed.data.permissions ?? []),
+        createdAt: now,
+        revokedAt: null,
+      });
     });
 
     return c.json({ id: roleId, role: parsed.data.role }, 201);
@@ -636,8 +812,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // DELETE /v1/role-assignments/:id (instant access revocation)
   // -------------------------------------------------------------------------
   app.delete("/v1/role-assignments/:id", async (c) => {
-    const session = await requireSession(c.req.raw.headers);
-    if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
     const roleId = c.req.param("id");
     const [target] = await db
@@ -648,7 +824,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     if (!target) return c.json({ error: "NOT_FOUND" }, 404);
 
     const callerAssignments = await getUserRoleAssignments(
-      session.user.id,
+      authCtx.user.id,
       target.organizationId,
     );
     const access = evaluateRoleAccess({
@@ -680,7 +856,6 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/access/introspect (service-to-service access & revocation check)
   // -------------------------------------------------------------------------
   app.post("/v1/access/introspect", async (c) => {
-    // Fail-closed: introspection key is always required unless explicitly omitted in non-prod tests
     if (!options.introspectionApiKey) {
       return c.json({ error: "INTROSPECTION_NOT_CONFIGURED" }, 503);
     }
