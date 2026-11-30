@@ -267,6 +267,85 @@ describe("tampiloka-identity end-to-end flow", () => {
       expect(((await afterRevoke.json()) as { active: boolean }).active).toBe(
         false,
       );
+
+      // 9. Privilege escalation & cross-outlet boundary test:
+      // Owner assigns Citra as manager ONLY for Garut outlet
+      const citra = await signUp(
+        app,
+        "Citra Manager",
+        "citra@gulapadi.test",
+        "SuperSecure123!",
+      );
+      const grantMgrRes = await app.request(
+        `http://identity.test/v1/organizations/${org.id}/role-assignments`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: owner.cookie,
+          },
+          body: JSON.stringify({
+            userId: citra.user.id,
+            outletId: garut.id,
+            role: "manager",
+          }),
+        },
+      );
+      expect(grantMgrRes.status).toBe(201);
+
+      // Citra CANNOT invite an owner (privilege escalation -> 403)
+      const escalateRes = await app.request(
+        `http://identity.test/v1/organizations/${org.id}/invitations`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: citra.cookie,
+          },
+          body: JSON.stringify({
+            email: "evil@gulapadi.test",
+            outletId: garut.id,
+            role: "owner",
+          }),
+        },
+      );
+      expect(escalateRes.status).toBe(403);
+
+      // Citra CANNOT invite a cashier to Bandung (cross-outlet -> 403)
+      const crossOutletRes = await app.request(
+        `http://identity.test/v1/organizations/${org.id}/invitations`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: citra.cookie,
+          },
+          body: JSON.stringify({
+            email: "bandung@gulapadi.test",
+            outletId: bandung.id,
+            role: "cashier",
+          }),
+        },
+      );
+      expect(crossOutletRes.status).toBe(403);
+
+      // Citra CAN invite a cashier to Garut (201)
+      const validInviteRes = await app.request(
+        `http://identity.test/v1/organizations/${org.id}/invitations`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: citra.cookie,
+          },
+          body: JSON.stringify({
+            email: "garut-kasir@gulapadi.test",
+            outletId: garut.id,
+            role: "cashier",
+          }),
+        },
+      );
+      expect(validInviteRes.status).toBe(201);
     } finally {
       client.close();
     }

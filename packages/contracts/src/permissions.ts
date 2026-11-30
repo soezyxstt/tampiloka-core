@@ -1,6 +1,6 @@
 import type { RoleAssignment, TampilokaRole } from "./identity.js";
 
-const ROLE_WEIGHT: Record<TampilokaRole, number> = {
+export const ROLE_WEIGHT: Record<TampilokaRole, number> = {
   owner: 100,
   admin: 90,
   manager: 70,
@@ -16,11 +16,52 @@ export function getActiveRoleAssignments(
   return assignments.filter((a) => a.revokedAt === null);
 }
 
+/**
+ * Prevents privilege escalation when inviting or assigning roles:
+ * - Only `owner` may grant `owner` or `admin`.
+ * - `admin` may grant `manager` and below.
+ * - `manager` may grant strictly below `manager` (`cashier`, `kitchen`, `staff`, `viewer`).
+ * - Lower roles cannot grant any role.
+ */
+export function canAssignRole(
+  actorRole: TampilokaRole,
+  targetRole: TampilokaRole,
+): boolean {
+  if (actorRole === "owner") return true;
+  if (actorRole === "admin") {
+    return ROLE_WEIGHT[targetRole] < ROLE_WEIGHT.admin;
+  }
+  if (actorRole === "manager") {
+    return ROLE_WEIGHT[targetRole] < ROLE_WEIGHT.manager;
+  }
+  return false;
+}
+
+/**
+ * Prevents lower-privileged actors from revoking equal or higher roles.
+ * Only `owner` may revoke `owner` or `admin`.
+ */
+export function canRevokeRole(
+  actorRole: TampilokaRole,
+  targetRole: TampilokaRole,
+): boolean {
+  if (actorRole === "owner") return true;
+  if (actorRole === "admin") {
+    return ROLE_WEIGHT[targetRole] < ROLE_WEIGHT.admin;
+  }
+  return false;
+}
+
 export interface AccessCheckInput {
   assignments: readonly RoleAssignment[];
   organizationId: string;
   outletId?: string | null;
   serviceInstanceId?: string | null;
+  /**
+   * When true, ONLY organization-wide assignments (`outletId === null && serviceInstanceId === null`)
+   * satisfy this check. Required for org-wide admin actions (creating outlets, registering services, etc.).
+   */
+  requireOrgWide?: boolean;
   allowedRoles?: readonly TampilokaRole[];
   requiredPermission?: string;
 }
@@ -28,34 +69,65 @@ export interface AccessCheckInput {
 export interface AccessCheckResult {
   allowed: boolean;
   matchedAssignment: RoleAssignment | null;
-  reason?: "no_active_assignment" | "role_not_allowed" | "missing_permission";
+  reason?:
+    | "no_active_assignment"
+    | "scope_violation"
+    | "role_not_allowed"
+    | "missing_permission";
 }
 
 /**
- * Evaluates whether a user's active role assignments grant access to a given
- * organization, optional outlet, and optional service instance.
+ * Strictly evaluates whether a user's active role assignments grant access to a given
+ * organization, outlet, and service instance.
  *
- * A `null` outletId on an assignment means "all outlets in this organization".
- * A `null` serviceInstanceId on an assignment means "all services in this organization".
+ * Security invariants:
+ * 1. If `requireOrgWide` is true, outlet-scoped or service-scoped assignments are NEVER accepted.
+ * 2. If `outletId` is null/omitted on a check, outlet-scoped assignments are NOT accepted for org-wide checks
+ *    unless `outletId` is explicitly specified to match that outlet.
+ * 3. If `serviceInstanceId` is null/omitted on a check, service-scoped assignments are NOT accepted unless
+ *    `serviceInstanceId` is explicitly specified to match that service.
  */
 export function evaluateRoleAccess(input: AccessCheckInput): AccessCheckResult {
-  const active = getActiveRoleAssignments(input.assignments);
+  const active = getActiveRoleAssignments(input.assignments).filter(
+    (a) => a.organizationId === input.organizationId,
+  );
+
+  if (active.length === 0) {
+    return {
+      allowed: false,
+      matchedAssignment: null,
+      reason: "no_active_assignment",
+    };
+  }
+
   const scoped = active.filter((assignment) => {
-    if (assignment.organizationId !== input.organizationId) return false;
-    if (
-      input.outletId &&
-      assignment.outletId !== null &&
-      assignment.outletId !== input.outletId
-    ) {
-      return false;
+    if (input.requireOrgWide) {
+      return (
+        assignment.outletId === null && assignment.serviceInstanceId === null
+      );
     }
-    if (
-      input.serviceInstanceId &&
-      assignment.serviceInstanceId !== null &&
-      assignment.serviceInstanceId !== input.serviceInstanceId
-    ) {
-      return false;
+
+    // Outlet boundary check:
+    // - Org-wide assignment (outletId === null) covers any outlet.
+    // - Outlet-scoped assignment ONLY covers that exact outletId.
+    if (assignment.outletId !== null) {
+      if (!input.outletId || assignment.outletId !== input.outletId) {
+        return false;
+      }
     }
+
+    // Service boundary check:
+    // - All-service assignment (serviceInstanceId === null) covers any service.
+    // - Service-scoped assignment ONLY covers that exact serviceInstanceId.
+    if (assignment.serviceInstanceId !== null) {
+      if (
+        !input.serviceInstanceId ||
+        assignment.serviceInstanceId !== input.serviceInstanceId
+      ) {
+        return false;
+      }
+    }
+
     return true;
   });
 
@@ -63,7 +135,7 @@ export function evaluateRoleAccess(input: AccessCheckInput): AccessCheckResult {
     return {
       allowed: false,
       matchedAssignment: null,
-      reason: "no_active_assignment",
+      reason: "scope_violation",
     };
   }
 
@@ -107,6 +179,39 @@ export function evaluateRoleAccess(input: AccessCheckInput): AccessCheckResult {
     matchedAssignment: null,
     reason: "missing_permission",
   };
+}
+
+/**
+ * Checks whether an actor can grant (or invite) a target role within the specified org/outlet/service scope.
+ * Enforces BOTH scope containment (outlet-scoped actor cannot grant org-wide or other-outlet access)
+ * AND non-escalation (`canAssignRole`).
+ */
+export function evaluateRoleGrantPermission(input: {
+  actorAssignments: readonly RoleAssignment[];
+  organizationId: string;
+  targetRole: TampilokaRole;
+  targetOutletId?: string | null;
+  targetServiceInstanceId?: string | null;
+}): { allowed: boolean; reason?: string } {
+  const scopeCheck = evaluateRoleAccess({
+    assignments: input.actorAssignments,
+    organizationId: input.organizationId,
+    outletId: input.targetOutletId ?? null,
+    serviceInstanceId: input.targetServiceInstanceId ?? null,
+    requireOrgWide:
+      !input.targetOutletId && !input.targetServiceInstanceId,
+    allowedRoles: ["owner", "admin", "manager"],
+  });
+
+  if (!scopeCheck.allowed || !scopeCheck.matchedAssignment) {
+    return { allowed: false, reason: scopeCheck.reason ?? "scope_violation" };
+  }
+
+  if (!canAssignRole(scopeCheck.matchedAssignment.role, input.targetRole)) {
+    return { allowed: false, reason: "privilege_escalation_denied" };
+  }
+
+  return { allowed: true };
 }
 
 export function getPrimaryRoleForOrganization(

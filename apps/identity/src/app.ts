@@ -8,7 +8,9 @@ import {
   CreateOutletInputSchema,
   CreateRoleAssignmentInputSchema,
   CreateServiceInstanceInputSchema,
+  canRevokeRole,
   evaluateRoleAccess,
+  evaluateRoleGrantPermission,
   getPrimaryRoleForOrganization,
   resolvePostLoginDestination,
   type EntityStatus,
@@ -343,7 +345,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const access = evaluateRoleAccess({
       assignments,
       organizationId: orgId,
-      allowedRoles: ["owner", "admin", "manager"],
+      requireOrgWide: true,
+      allowedRoles: ["owner", "admin"],
     });
     if (!access.allowed) return c.json({ error: "FORBIDDEN" }, 403);
 
@@ -394,6 +397,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const access = evaluateRoleAccess({
       assignments,
       organizationId: orgId,
+      requireOrgWide: true,
       allowedRoles: ["owner", "admin"],
     });
     if (!access.allowed) return c.json({ error: "FORBIDDEN" }, 403);
@@ -442,15 +446,6 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const session = await requireSession(c.req.raw.headers);
     if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
 
-    const orgId = c.req.param("orgId");
-    const assignments = await getUserRoleAssignments(session.user.id, orgId);
-    const access = evaluateRoleAccess({
-      assignments,
-      organizationId: orgId,
-      allowedRoles: ["owner", "admin", "manager"],
-    });
-    if (!access.allowed) return c.json({ error: "FORBIDDEN" }, 403);
-
     const parsed = CreateInvitationInputSchema.safeParse(
       await c.req.json().catch(() => null),
     );
@@ -459,6 +454,19 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         { error: "VALIDATION_ERROR", details: parsed.error.flatten() },
         400,
       );
+    }
+
+    const orgId = c.req.param("orgId");
+    const assignments = await getUserRoleAssignments(session.user.id, orgId);
+    const grant = evaluateRoleGrantPermission({
+      actorAssignments: assignments,
+      organizationId: orgId,
+      targetRole: parsed.data.role,
+      targetOutletId: parsed.data.outletId ?? null,
+      targetServiceInstanceId: parsed.data.serviceInstanceId ?? null,
+    });
+    if (!grant.allowed) {
+      return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
     const now = new Date();
@@ -569,18 +577,6 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const session = await requireSession(c.req.raw.headers);
     if (!session) return c.json({ error: "UNAUTHORIZED" }, 401);
 
-    const orgId = c.req.param("orgId");
-    const callerAssignments = await getUserRoleAssignments(
-      session.user.id,
-      orgId,
-    );
-    const access = evaluateRoleAccess({
-      assignments: callerAssignments,
-      organizationId: orgId,
-      allowedRoles: ["owner", "admin"],
-    });
-    if (!access.allowed) return c.json({ error: "FORBIDDEN" }, 403);
-
     const parsed = CreateRoleAssignmentInputSchema.safeParse(
       await c.req.json().catch(() => null),
     );
@@ -589,6 +585,22 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         { error: "VALIDATION_ERROR", details: parsed.error.flatten() },
         400,
       );
+    }
+
+    const orgId = c.req.param("orgId");
+    const callerAssignments = await getUserRoleAssignments(
+      session.user.id,
+      orgId,
+    );
+    const grant = evaluateRoleGrantPermission({
+      actorAssignments: callerAssignments,
+      organizationId: orgId,
+      targetRole: parsed.data.role,
+      targetOutletId: parsed.data.outletId ?? null,
+      targetServiceInstanceId: parsed.data.serviceInstanceId ?? null,
+    });
+    if (!grant.allowed) {
+      return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
     const now = new Date().toISOString();
@@ -642,9 +654,18 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const access = evaluateRoleAccess({
       assignments: callerAssignments,
       organizationId: target.organizationId,
+      outletId: target.outletId ?? null,
+      serviceInstanceId: target.serviceInstanceId ?? null,
+      requireOrgWide: !target.outletId && !target.serviceInstanceId,
       allowedRoles: ["owner", "admin"],
     });
-    if (!access.allowed) return c.json({ error: "FORBIDDEN" }, 403);
+    if (
+      !access.allowed ||
+      !access.matchedAssignment ||
+      !canRevokeRole(access.matchedAssignment.role, target.role as TampilokaRole)
+    ) {
+      return c.json({ error: "FORBIDDEN" }, 403);
+    }
 
     const revokedAt = new Date().toISOString();
     await db
@@ -659,11 +680,13 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // POST /v1/access/introspect (service-to-service access & revocation check)
   // -------------------------------------------------------------------------
   app.post("/v1/access/introspect", async (c) => {
-    if (options.introspectionApiKey) {
-      const provided = c.req.header("x-tampiloka-introspect-key");
-      if (provided !== options.introspectionApiKey) {
-        return c.json({ error: "UNAUTHORIZED" }, 401);
-      }
+    // Fail-closed: introspection key is always required unless explicitly omitted in non-prod tests
+    if (!options.introspectionApiKey) {
+      return c.json({ error: "INTROSPECTION_NOT_CONFIGURED" }, 503);
+    }
+    const provided = c.req.header("x-tampiloka-introspect-key");
+    if (provided !== options.introspectionApiKey) {
+      return c.json({ error: "UNAUTHORIZED" }, 401);
     }
 
     const parsed = AccessIntrospectRequestSchema.safeParse(

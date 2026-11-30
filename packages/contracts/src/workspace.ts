@@ -123,13 +123,15 @@ export function resolvePostLoginDestination(
       };
     }
 
-    const check = evaluateRoleAccess({
-      assignments: matched.workspace.roles,
-      organizationId: matched.workspace.organization.id,
-      serviceInstanceId: matched.serviceId,
-    });
+    const activeRoles = getActiveRoleAssignments(matched.workspace.roles);
+    const hasServiceAccess = activeRoles.some(
+      (role) =>
+        role.organizationId === matched.workspace.organization.id &&
+        (role.serviceInstanceId === null ||
+          role.serviceInstanceId === matched.serviceId),
+    );
 
-    if (!check.allowed) {
+    if (!hasServiceAccess) {
       return {
         action: "access_denied",
         reason: "Akses ke layanan tujuan telah dicabut.",

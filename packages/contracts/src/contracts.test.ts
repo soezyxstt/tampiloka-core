@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  canAssignRole,
   evaluateRoleAccess,
+  evaluateRoleGrantPermission,
   resolvePostLoginDestination,
   type RoleAssignment,
   type WorkspaceEntry,
@@ -117,6 +119,79 @@ describe("evaluateRoleAccess", () => {
     });
     expect(res.allowed).toBe(false);
     expect(res.reason).toBe("no_active_assignment");
+  });
+
+  it("denies outlet-scoped assignment when org-wide check is requested", () => {
+    const res = evaluateRoleAccess({
+      assignments,
+      organizationId: "org-gp",
+      requireOrgWide: true,
+    });
+    expect(res.allowed).toBe(false);
+    expect(res.reason).toBe("scope_violation");
+  });
+
+  it("prevents privilege escalation and cross-outlet invitation", () => {
+    expect(canAssignRole("manager", "owner")).toBe(false);
+    expect(canAssignRole("manager", "admin")).toBe(false);
+    expect(canAssignRole("manager", "manager")).toBe(false);
+    expect(canAssignRole("manager", "cashier")).toBe(true);
+    expect(canAssignRole("admin", "owner")).toBe(false);
+    expect(canAssignRole("admin", "manager")).toBe(true);
+    expect(canAssignRole("owner", "owner")).toBe(true);
+
+    const garutManager: RoleAssignment[] = [
+      {
+        id: "ra-mgr",
+        userId: "u-mgr",
+        organizationId: "org-gp",
+        outletId: "org-gp-outlet-1",
+        serviceInstanceId: null,
+        role: "manager",
+        permissions: [],
+        revokedAt: null,
+      },
+    ];
+
+    // Garut manager CAN invite cashier to Garut
+    expect(
+      evaluateRoleGrantPermission({
+        actorAssignments: garutManager,
+        organizationId: "org-gp",
+        targetOutletId: "org-gp-outlet-1",
+        targetRole: "cashier",
+      }).allowed,
+    ).toBe(true);
+
+    // Garut manager CANNOT invite owner to Garut
+    expect(
+      evaluateRoleGrantPermission({
+        actorAssignments: garutManager,
+        organizationId: "org-gp",
+        targetOutletId: "org-gp-outlet-1",
+        targetRole: "owner",
+      }),
+    ).toEqual({ allowed: false, reason: "privilege_escalation_denied" });
+
+    // Garut manager CANNOT invite cashier to Bandung
+    expect(
+      evaluateRoleGrantPermission({
+        actorAssignments: garutManager,
+        organizationId: "org-gp",
+        targetOutletId: "org-gp-outlet-2",
+        targetRole: "cashier",
+      }).allowed,
+    ).toBe(false);
+
+    // Garut manager CANNOT invite org-wide cashier
+    expect(
+      evaluateRoleGrantPermission({
+        actorAssignments: garutManager,
+        organizationId: "org-gp",
+        targetOutletId: null,
+        targetRole: "cashier",
+      }).allowed,
+    ).toBe(false);
   });
 });
 
