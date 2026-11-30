@@ -874,6 +874,78 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       );
     }
 
+    // Validate active organization, membership, outlet, and service_instance status
+    const [orgRow] = await db
+      .select()
+      .from(organizations)
+      .where(eq(organizations.id, parsed.data.organizationId));
+    if (!orgRow || orgRow.status !== "active") {
+      return c.json({
+        active: false,
+        role: null,
+        permissions: [],
+        reason: "organization_inactive",
+      });
+    }
+
+    const [memRow] = await db
+      .select()
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.organizationId, parsed.data.organizationId),
+          eq(memberships.userId, parsed.data.userId),
+        ),
+      );
+    if (!memRow || memRow.status !== "active") {
+      return c.json({
+        active: false,
+        role: null,
+        permissions: [],
+        reason: "membership_inactive",
+      });
+    }
+
+    if (parsed.data.outletId) {
+      const [outletRow] = await db
+        .select()
+        .from(outlets)
+        .where(
+          and(
+            eq(outlets.id, parsed.data.outletId),
+            eq(outlets.organizationId, parsed.data.organizationId),
+          ),
+        );
+      if (!outletRow || outletRow.status !== "active") {
+        return c.json({
+          active: false,
+          role: null,
+          permissions: [],
+          reason: "outlet_inactive",
+        });
+      }
+    }
+
+    if (parsed.data.serviceInstanceId) {
+      const [svcRow] = await db
+        .select()
+        .from(serviceInstances)
+        .where(
+          and(
+            eq(serviceInstances.id, parsed.data.serviceInstanceId),
+            eq(serviceInstances.organizationId, parsed.data.organizationId),
+          ),
+        );
+      if (!svcRow || svcRow.status !== "active") {
+        return c.json({
+          active: false,
+          role: null,
+          permissions: [],
+          reason: "service_inactive",
+        });
+      }
+    }
+
     const assignments = await getUserRoleAssignments(
       parsed.data.userId,
       parsed.data.organizationId,

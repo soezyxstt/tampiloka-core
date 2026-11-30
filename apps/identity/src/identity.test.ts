@@ -7,7 +7,10 @@ import { createIdentityApp } from "./app.js";
 import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
-import { user as userTable } from "./db/schema.js";
+import {
+  organizations as orgTable,
+  user as userTable,
+} from "./db/schema.js";
 
 async function createTestHarness() {
   const dbPath = join(
@@ -388,6 +391,34 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
         },
       );
       expect(crossOutletRes.status).toBe(403);
+
+      // 10. Suspended organization immediately fails introspection even for owner
+      await db
+        .update(orgTable)
+        .set({ status: "suspended" })
+        .where(eq(orgTable.id, org.id));
+
+      const suspendedIntrospect = await app.request(
+        "http://identity.test/v1/access/introspect",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-tampiloka-introspect-key": "test-introspect-key",
+          },
+          body: JSON.stringify({
+            userId: owner.user.id,
+            organizationId: org.id,
+            outletId: garut.id,
+            serviceInstanceId: svc.id,
+            allowedRoles: ["owner"],
+          }),
+        },
+      );
+      expect(await suspendedIntrospect.json()).toMatchObject({
+        active: false,
+        reason: "organization_inactive",
+      });
     } finally {
       cleanup();
     }
