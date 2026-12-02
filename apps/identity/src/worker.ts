@@ -1,4 +1,4 @@
-import { createIdentityAuth } from "./auth.js";
+import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
 import { getPortalConfig } from "./portal.js";
@@ -14,6 +14,8 @@ export interface WorkerEnv {
   CONSENT_PAGE_URL?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  GOOGLE_SIGN_IN_ENABLED?: string;
+  WORKER_VERSION?: { id: string };
   INTROSPECTION_API_KEY?: string;
 }
 
@@ -40,19 +42,14 @@ export default {
       trustedOrigins,
       loginPage: env.LOGIN_PAGE_URL,
       consentPage: env.CONSENT_PAGE_URL,
-      google:
-        env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
-          ? {
-              clientId: env.GOOGLE_CLIENT_ID,
-              clientSecret: env.GOOGLE_CLIENT_SECRET,
-            }
-          : undefined,
+      google: getEnabledGoogleProvider(env),
     });
 
     const app = createIdentityApp({
       db,
       auth,
       portal,
+      workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
       introspectionApiKey: env.INTROSPECTION_API_KEY,
     });

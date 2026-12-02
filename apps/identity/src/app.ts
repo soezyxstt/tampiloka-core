@@ -43,6 +43,7 @@ export interface CreateIdentityAppOptions {
   auth: IdentityAuth;
   issuer?: string;
   portal?: PortalConfig;
+  workerVersion?: string;
   trustedOrigins?: string[];
   /**
    * Allowed origins/host patterns for `service_instances.baseUrl` registration.
@@ -153,6 +154,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
   app.get("/ready", async (c) => {
     c.header("Cache-Control", "no-store");
+    if (options.workerVersion) c.header("X-Tampiloka-Worker-Version", options.workerVersion);
     try {
       if (options.portal && await isPortalReady(db, options.portal)) {
         return c.json({ ok: true, service: "tampiloka-identity" });

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { serve } from "@hono/node-server";
-import { createIdentityAuth } from "./auth.js";
+import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
@@ -48,13 +48,11 @@ const auth = createIdentityAuth({
   trustedOrigins,
   loginPage: process.env.LOGIN_PAGE_URL,
   consentPage: process.env.CONSENT_PAGE_URL,
-  google:
-    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
-      ? {
-          clientId: process.env.GOOGLE_CLIENT_ID,
-          clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        }
-      : undefined,
+  google: getEnabledGoogleProvider({
+    GOOGLE_SIGN_IN_ENABLED: process.env.GOOGLE_SIGN_IN_ENABLED,
+    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+  }),
 });
 
 const app = createIdentityApp({
