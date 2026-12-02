@@ -101,9 +101,25 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
     const { service } = await expectJson<{ service: { id: string } }>(
       await request("POST", `${orgPath}/services`, operator.cookie, serviceInput), 201,
     );
+    const otherPath = `${admin}/${other.id}`;
+    expect((await request("POST", `${otherPath}/services`, operator.cookie, {
+      ...serviceInput, baseUrl: "https://CAFE.tampiloka.site/menu",
+    })).status).toBe(409);
+    const { service: second } = await expectJson<{ service: { id: string } }>(await request(
+      "POST", `${otherPath}/services`, operator.cookie, { ...serviceInput, baseUrl: "https://other.tampiloka.site" },
+    ), 201);
+    expect((await request("PATCH", `${otherPath}/services/${second.id}`, operator.cookie, {
+      baseUrl: "https://cafe.tampiloka.site/another",
+    })).status).toBe(409);
+    expect((await request("POST", `${otherPath}/services/${second.id}/domains`, operator.cookie, {
+      hostname: "cafe.tampiloka.site",
+    })).status).toBe(409);
     const domainPath = `${orgPath}/services/${service.id}/domains`;
-    expect((await request("POST", domainPath, operator.cookie, { hostname: "CAFE.EXAMPLE.TEST" })).status).toBe(201);
-    expect((await request("POST", domainPath, operator.cookie, { hostname: "cafe.example.test" })).status).toBe(409);
+    expect((await request("POST", domainPath, operator.cookie, { hostname: "CUSTOM.TAMPILOKA.SITE" })).status).toBe(201);
+    expect((await request("POST", domainPath, operator.cookie, { hostname: "custom.tampiloka.site" })).status).toBe(409);
+    expect((await request("POST", `${otherPath}/services`, operator.cookie, {
+      ...serviceInput, baseUrl: "https://custom.tampiloka.site",
+    })).status).toBe(409);
     const resources = await expectJson<{ services: { baseUrl: string }[] }>(
       await request("GET", `${orgPath}/resources`, operator.cookie), 200,
     );

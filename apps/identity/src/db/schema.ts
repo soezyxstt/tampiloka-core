@@ -505,3 +505,14 @@ export const workspaceFeedbackScreenshots = sqliteTable(
   },
   (table) => [index("workspace_feedback_screenshots_expiry_idx").on(table.expiresAt)],
 );
+
+export const clientLandings = sqliteTable("client_landings", {
+  projectId: text("project_id").primaryKey().notNull(),
+  organizationId: text("organization_id").notNull()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  origin: text("origin").notNull().unique(),
+  serviceId: text("service_id").notNull().unique()
+    .references(() => serviceInstances.id, { onDelete: "cascade" }),
+  clientId: text("client_id").notNull().unique()
+    .references(() => oauthClient.clientId, { onDelete: "cascade" }),
+});

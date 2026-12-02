@@ -79,6 +79,8 @@ jobs:
           DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
           BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
           INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          CLIENT_LANDING_DOMAIN_SUFFIXES: ${{ vars.CLIENT_LANDING_DOMAIN_SUFFIXES }}
+          CLIENT_LANDING_PROVISIONING_KEY: ${{ secrets.CLIENT_LANDING_PROVISIONING_KEY }}
           GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_SIGN_IN_ENABLED: ${{ vars.GOOGLE_SIGN_IN_ENABLED || 'false' }}
@@ -88,8 +90,17 @@ jobs:
           trap 'rm -f -- "$WRANGLER_OUTPUT_FILE_PATH"' EXIT
           node --input-type=module <<'NODE' | pnpm --filter @tampiloka/identity exec wrangler versions upload --env staging --secrets-file /dev/stdin --var "GOOGLE_SIGN_IN_ENABLED:$GOOGLE_SIGN_IN_ENABLED"
           const required = ["DATABASE_URL", "DATABASE_AUTH_TOKEN", "BETTER_AUTH_SECRET", "INTROSPECTION_API_KEY"];
-          const optional = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
-          const keys = process.env.GOOGLE_SIGN_IN_ENABLED === "true" ? [...required, ...optional] : required;
+          const keys = [...required];
+          if (process.env.GOOGLE_SIGN_IN_ENABLED === "true") keys.push("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET");
+          const landingEnabled = Boolean(process.env.CLIENT_LANDING_DOMAIN_SUFFIXES);
+          const landingKey = process.env.CLIENT_LANDING_PROVISIONING_KEY;
+          if (landingEnabled !== Boolean(landingKey)) {
+            throw new Error("Configure both staging landing settings together");
+          }
+          if (landingEnabled) {
+            if (landingKey.length < 32) throw new Error("Staging landing provisioning key must have at least 32 characters");
+            keys.push("CLIENT_LANDING_DOMAIN_SUFFIXES", "CLIENT_LANDING_PROVISIONING_KEY");
+          }
           process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
           NODE
           version="$(jq -ser 'map(select(.type == "version-upload" and .wrangler_environment == "staging")) | last | .version_id | select(test("^[0-9a-f-]{36}$"))' "$WRANGLER_OUTPUT_FILE_PATH")"

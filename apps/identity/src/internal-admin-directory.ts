@@ -5,9 +5,10 @@ import {
   EntityStatusSchema, OutletGeofenceSchema,
 } from "@tampiloka/contracts";
 import type { IdentityDb } from "./db/index.js";
-import { organizations, outletGeofences, outlets, serviceDomains, serviceInstances } from "./db/schema.js";
+import { clientLandings, organizations, outletGeofences, outlets, serviceDomains, serviceInstances } from "./db/schema.js";
 import type { AdminGuard, AdminRoutes } from "./internal-admin.js";
 import { readInput } from "./request.js";
+import { serviceHostname, serviceHostnameIsClaimed } from "./service-hosts.js";
 import { findOrganization, findOutlet, findService, generateIdentityId } from "./workspace-directory.js";
 
 const updateOrganization = CreateOrganizationInputSchema.pick({ name: true })
@@ -132,36 +133,55 @@ export function registerAdminDirectory(
     return c.json({ geofence: input.data });
   });
 
-  function trustedServiceUrl(raw: string) {
-    const url = new URL(raw);
-    return !url.username && !url.password && trustServiceUrl(raw);
-  }
-
   app.post("/organizations/:orgId/services", directory, async (c) => {
     const input = CreateServiceInstanceInputSchema.safeParse(await readInput(c.req.raw));
     const orgId = c.req.param("orgId");
     if (!input.success) return c.json({ error: "VALIDATION_ERROR" }, 400);
-    if (!trustedServiceUrl(input.data.baseUrl)) return c.json({ error: "UNTRUSTED_SERVICE_ORIGIN" }, 400);
+    const hostname = serviceHostname(input.data.baseUrl);
+    if (!hostname || !trustServiceUrl(input.data.baseUrl)) return c.json({ error: "UNTRUSTED_SERVICE_ORIGIN" }, 400);
     if (!await findOrganization(db, orgId)) return c.json({ error: "NOT_FOUND" }, 404);
-    const [row] = await db.insert(serviceInstances).values({
-      id: generateIdentityId("svc"), organizationId: orgId, serviceType: input.data.serviceType,
-      label: input.data.label, baseUrl: input.data.baseUrl, metadataJson: JSON.stringify(input.data.metadata ?? {}),
-      createdAt: new Date().toISOString(),
-    }).returning();
+    const id = generateIdentityId("svc");
+    const row = await db.transaction(async (tx) => {
+      if (await serviceHostnameIsClaimed(tx, hostname, id)) return;
+      const [created] = await tx.insert(serviceInstances).values({
+        id, organizationId: orgId, serviceType: input.data.serviceType,
+        label: input.data.label, baseUrl: input.data.baseUrl, metadataJson: JSON.stringify(input.data.metadata ?? {}),
+        createdAt: new Date().toISOString(),
+      }).returning();
+      return created;
+    });
+    if (!row) return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
     return c.json({ service: row }, 201);
   });
 
   app.patch("/organizations/:orgId/services/:serviceId", directory, async (c) => {
     const input = updateService.safeParse(await readInput(c.req.raw));
     if (!input.success || Object.keys(input.data).length === 0) return c.json({ error: "VALIDATION_ERROR" }, 400);
-    if (input.data.baseUrl && !trustedServiceUrl(input.data.baseUrl)) {
+    const hostname = input.data.baseUrl && serviceHostname(input.data.baseUrl);
+    if (input.data.baseUrl && (!hostname || !trustServiceUrl(input.data.baseUrl))) {
       return c.json({ error: "UNTRUSTED_SERVICE_ORIGIN" }, 400);
     }
-    const [row] = await db.update(serviceInstances).set(input.data).where(and(
-      eq(serviceInstances.organizationId, c.req.param("orgId")), eq(serviceInstances.id, c.req.param("serviceId")),
-    )).returning();
-    if (!row) return c.json({ error: "NOT_FOUND" }, 404);
-    return c.json({ service: row });
+    const orgId = c.req.param("orgId");
+    const serviceId = c.req.param("serviceId");
+    const result = await db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(serviceInstances).where(and(
+        eq(serviceInstances.organizationId, orgId), eq(serviceInstances.id, serviceId),
+      ));
+      if (!existing) return { error: "NOT_FOUND" as const, status: 404 as const };
+      if (hostname && input.data.baseUrl !== existing.baseUrl) {
+        const [managed] = await tx.select({ projectId: clientLandings.projectId })
+          .from(clientLandings).where(eq(clientLandings.serviceId, serviceId));
+        if (managed) return { error: "MANAGED_SERVICE_ORIGIN" as const, status: 409 as const };
+        if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) {
+          return { error: "SERVICE_HOSTNAME_IN_USE" as const, status: 409 as const };
+        }
+      }
+      const [row] = await tx.update(serviceInstances).set(input.data)
+        .where(eq(serviceInstances.id, serviceId)).returning();
+      return { row };
+    });
+    if (result.error) return c.json({ error: result.error }, result.status);
+    return c.json({ service: result.row });
   });
 
   const serviceDomainRoute = "/organizations/:orgId/services/:serviceId/domains";
@@ -178,9 +198,13 @@ export function registerAdminDirectory(
     if (!input.success) return c.json({ error: "VALIDATION_ERROR" }, 400);
     const service = await findService(db, c.req.param("orgId"), c.req.param("serviceId"));
     if (!service) return c.json({ error: "NOT_FOUND" }, 404);
-    const [row] = await db.insert(serviceDomains).values({
-      hostname: input.data.hostname, serviceInstanceId: service.id, createdAt: new Date().toISOString(),
-    }).onConflictDoNothing({ target: serviceDomains.hostname }).returning();
+    const row = await db.transaction(async (tx) => {
+      if (await serviceHostnameIsClaimed(tx, input.data.hostname, service.id)) return;
+      const [created] = await tx.insert(serviceDomains).values({
+        hostname: input.data.hostname, serviceInstanceId: service.id, createdAt: new Date().toISOString(),
+      }).onConflictDoNothing({ target: serviceDomains.hostname }).returning();
+      return created;
+    });
     if (!row) return c.json({ error: "DOMAIN_ALREADY_REGISTERED" }, 409);
     return c.json({ domain: row }, 201);
   });
