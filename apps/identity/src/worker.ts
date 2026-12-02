@@ -42,10 +42,7 @@ export default {
       url: env.DATABASE_URL,
       authToken: env.DATABASE_AUTH_TOKEN,
     });
-    const trustedOrigins = (env.TRUSTED_ORIGINS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const trustedOrigins = (env.TRUSTED_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean);
 
     const auth = createIdentityAuth({
       db,
