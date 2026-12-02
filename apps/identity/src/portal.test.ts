@@ -10,7 +10,7 @@ import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { provisionPortal } from "./db/provision.js";
-import { oauthClientResource, oauthResource, serviceDomains, serviceInstances, user } from "./db/schema.js";
+import { oauthClientResource, oauthResource, organizations, serviceDomains, serviceInstances, user } from "./db/schema.js";
 import { getPortalConfig, PORTAL_CLIENT_ID, PORTAL_SCOPES } from "./portal.js";
 
 it("provisions a fresh database and completes first-party PKCE with real OIDC tokens", async () => {
@@ -161,6 +161,20 @@ it("provisions a fresh database and completes first-party PKCE with real OIDC to
       hostname: new URL(otherOrigin).hostname, serviceInstanceId: "svc_reserved", createdAt: new Date().toISOString(),
     });
     expect((await request(landingPath + planQuery(otherOrigin), { headers: deploymentHeaders })).status).toBe(409);
+    const legacyOrigin = "https://legacy.clients-staging.test";
+    const now = new Date().toISOString();
+    await db.insert(organizations).values({
+      id: "org_other", slug: "other-client", name: "Other Client", createdAt: now, updatedAt: now,
+    });
+    await db.insert(serviceInstances).values({
+      id: "svc_legacy", organizationId: "org_other", serviceType: "cafe", label: "Legacy",
+      baseUrl: "https://%6cEGACY.clients-staging.test./pos", createdAt: now,
+    });
+    expect((await request(landingPath + planQuery(legacyOrigin), { headers: deploymentHeaders })).status).toBe(409);
+    expect((await request(landingPath, {
+      method: "PUT", headers: deploymentHeaders,
+      body: JSON.stringify({ origin: legacyOrigin, label: "Blocked", outlets: [] }),
+    })).status).toBe(409);
     const plan = await request(landingPath + planQuery(landingOrigin), { headers: deploymentHeaders });
     expect(plan.status).toBe(200);
     const planned = await plan.json();

@@ -40,6 +40,7 @@ import {
 } from "./client-landings.js";
 import type { IdentityDb } from "./db/index.js";
 import { createInternalAdmin } from "./internal-admin.js";
+import { serviceHostname, serviceHostnameIsClaimed } from "./service-hosts.js";
 import { isTrustedWriteOrigin, readInput } from "./request.js";
 import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
 import { getWorkspaceFeatures } from "./workspace-features.js";
@@ -597,7 +598,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       );
     }
 
-    if (!isTrustedServiceUrl(parsed.data.baseUrl, options.trustedServiceOrigins)) {
+    const hostname = serviceHostname(parsed.data.baseUrl);
+    if (!hostname || !isTrustedServiceUrl(parsed.data.baseUrl, options.trustedServiceOrigins)) {
       return c.json(
         {
           error: "UNTRUSTED_SERVICE_ORIGIN",
@@ -610,16 +612,21 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const serviceId = generateId("svc");
-    await db.insert(serviceInstances).values({
-      id: serviceId,
-      organizationId: orgId,
-      serviceType: parsed.data.serviceType,
-      label: parsed.data.label,
-      baseUrl: parsed.data.baseUrl,
-      status: "active",
-      metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
-      createdAt: now,
+    const registered = await db.transaction(async (tx) => {
+      if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) return false;
+      await tx.insert(serviceInstances).values({
+        id: serviceId,
+        organizationId: orgId,
+        serviceType: parsed.data.serviceType,
+        label: parsed.data.label,
+        baseUrl: parsed.data.baseUrl,
+        status: "active",
+        metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
+        createdAt: now,
+      });
+      return true;
     });
+    if (!registered) return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
 
     return c.json(
       {

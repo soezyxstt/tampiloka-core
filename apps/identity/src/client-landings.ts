@@ -2,6 +2,7 @@ import { and, eq, or } from "drizzle-orm";
 import { CreateOutletInputSchema, evaluateRoleAccess, type TampilokaRole } from "@tampiloka/contracts";
 import { z } from "zod";
 import type { IdentityDb } from "./db/index.js";
+import { serviceHostnameIsClaimed, type IdentityTransaction } from "./service-hosts.js";
 import {
   clientLandings,
   memberships,
@@ -71,7 +72,6 @@ export class LandingRegistrationError extends Error {
 }
 
 type ClientLandingInput = z.infer<typeof ClientLandingInput>;
-type LandingTransaction = Parameters<Parameters<IdentityDb["transaction"]>[0]>[0];
 
 export async function registerClientLanding({
   db, actorId, orgId, projectId, origin, serviceType, primaryOutletSlug, input,
@@ -85,7 +85,7 @@ export async function registerClientLanding({
   primaryOutletSlug?: string;
   input?: ClientLandingInput;
 }) {
-  async function register(tx: IdentityDb | LandingTransaction) {
+  async function register(tx: IdentityDb | IdentityTransaction) {
     const [membership] = await tx.select({ id: memberships.id })
       .from(memberships)
       .innerJoin(organizations, eq(organizations.id, memberships.organizationId))
@@ -122,7 +122,7 @@ export async function registerClientLanding({
     const serviceId = `svc_${serviceType}_${projectId}`;
     const hostname = new URL(origin).hostname;
     const [domain] = await tx.select().from(serviceDomains).where(eq(serviceDomains.hostname, hostname));
-    if (domain && domain.serviceInstanceId !== serviceId) {
+    if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) {
       throw new LandingRegistrationError(409, "CLIENT_LANDING_DOMAIN_IN_USE");
     }
     const defaultOutletId = (slug: string) => `out_${projectId.replaceAll("-", "")}_${slug}`;
