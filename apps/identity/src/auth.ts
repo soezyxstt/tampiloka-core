@@ -4,7 +4,7 @@ import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
-import { PORTAL_SCOPES } from "./portal.js";
+import { isNativeOrigin, PORTAL_SCOPES } from "./portal.js";
 
 export interface CreateIdentityAuthOptions {
   db: IdentityDb;
@@ -42,7 +42,7 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
   return betterAuth({
     secret: options.secret,
     baseURL: options.baseURL,
-    trustedOrigins: options.trustedOrigins ?? [],
+    trustedOrigins: (options.trustedOrigins ?? []).filter((origin) => !isNativeOrigin(origin)),
     emailAndPassword: {
       enabled: true,
     },
