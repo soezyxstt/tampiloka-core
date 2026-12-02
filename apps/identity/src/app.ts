@@ -27,6 +27,8 @@ import {
   type WorkspaceContext,
   type WorkspaceEntry,
 } from "@tampiloka/contracts";
+import { createNativeDeliveryRoutes } from "./native-delivery.js";
+import type { NativeDeliveryOptions } from "./native-providers.js";
 import type { IdentityAuth } from "./auth.js";
 import {
   ClientLandingInput,
@@ -75,6 +77,7 @@ export interface CreateIdentityAppOptions {
   clientLandingDomainSuffixes?: string[];
   clientLandingProvisioningKey?: string;
   introspectionApiKey?: string;
+  nativeDelivery?: NativeDeliveryOptions;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
 }
@@ -154,7 +157,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   const nativeCors = cors({
     origin: (origin) => isNativeOrigin(origin) ? origin : "",
     allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["GET", "POST", "OPTIONS"],
+    allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
   });
   const webCors = cors({
       origin: (origin) => {
@@ -177,6 +180,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const method = c.req.method === "OPTIONS" ? c.req.header("Access-Control-Request-Method") : c.req.method;
     const permitted = (isNativeTokenRoute(c.req.path) && method === "POST") ||
       (c.req.path === "/v1/me/workspaces" && method === "GET") ||
+      (c.req.path === "/v1/native/orders" && method === "GET") ||
+      (c.req.path === "/v1/native/devices" && method === "POST") ||
+      (method === "DELETE" && /^\/v1\/native\/devices\/[\da-f-]+$/i.test(c.req.path)) ||
       (method === "POST" && /^\/v1\/organizations\/[^/]+\/feedback$/.test(c.req.path));
     if (!permitted) return c.json({ error: "FORBIDDEN" }, 403);
     return nativeCors(c, async () => {
@@ -302,6 +308,11 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       },
     };
   }
+
+  app.route("/v1/native", createNativeDeliveryRoutes(db, options.nativeDelivery ?? {}, async request => {
+    if (!/^Bearer\s+\S+$/i.test(request.headers.get("authorization") ?? "")) return null;
+    return (await requireAuthenticatedUser(request))?.user.id ?? null;
+  }));
 
   async function getUserRoleAssignments(
     userId: string,

@@ -45,6 +45,36 @@ pnpm --filter @tampiloka/identity run provision
 pnpm dev:identity
 ```
 
+## Notifikasi pesanan aplikasi
+
+Backend Cafe yang terikat ke satu organisasi, outlet, dan layanan dapat
+mendaftarkan pesanan yang telah diterima melalui `POST /v1/native/orders`.
+Core menyimpan satu event per pesanan, membatasi penerima pada anggota aktif
+dengan peran operasional di outlet tersebut, dan memeriksa ulang akses sebelum
+pengiriman. Desktop membaca antrean dengan token pengguna. Payload hanya
+memberi tahu bahwa ada pesanan baru. Payload tidak berisi nama pelanggan,
+detail pesanan, atau ID outlet.
+
+Terapkan migrasi `0004_native_delivery.sql` melalui provisioning sebelum
+mengaktifkan fitur pada environment yang sesuai. Untuk publisher, simpan kunci
+induk `NATIVE_PUSH_PUBLISHER_KEY` hanya di Core. Credential masing-masing
+backend Cafe adalah HMAC-SHA256 base64url dari string
+`tampiloka-order:<orgId>:<outletId>:<serviceId>`, menggunakan kunci induk.
+Gunakan Infisical pada project Tampiloka yang telah dikonfirmasi untuk
+meneruskan credential sesuai scope. Jangan gunakan kunci induk pada Cafe atau
+mencetak nilai credential.
+
+| Jalur | Konfigurasi runtime |
+| --- | --- |
+| FCM | Set `NATIVE_FCM_PROJECT_ID`, `NATIVE_FCM_CLIENT_EMAIL`, dan `NATIVE_FCM_PRIVATE_KEY`. Worker memproses antrean setiap menit. |
+| APNs | Jalankan `pnpm --filter @tampiloka/identity pump-push` setiap menit pada runtime Node dengan database Identity yang sama, `NATIVE_APNS_TEAM_ID`, `NATIVE_APNS_KEY_ID`, `NATIVE_APNS_PRIVATE_KEY`, dan `NATIVE_APNS_ENVIRONMENT=sandbox` atau `production`. Aktifkan `NATIVE_APNS_EXTERNAL_DISPATCHER=true` pada Worker setelah dispatcher berjalan. Node menggunakan koneksi HTTP/2 ke APNs. |
+| Desktop | Masukkan origin WebView Desktop yang benar ke konfigurasi CORS Identity. Aplikasi meminta notifikasi sistem saat proses desktop sedang berjalan. |
+
+Registrasi seluler kedaluwarsa setelah 24 jam dan diperbarui saat aplikasi
+dibuka. Event desktop dan token kedaluwarsa dibersihkan oleh dispatcher.
+Verifikasi status kirim pada perangkat fisik dan environment provider yang
+sesuai sebelum mengaktifkan notifikasi bagi staf.
+
 ## Konsol administrasi internal
 
 Konsol memakai sesi Identity dan akun dengan email terverifikasi. Peran organisasi

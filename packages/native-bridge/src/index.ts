@@ -36,25 +36,13 @@ function createTauriBridge(): NativeBridge {
     platform: "tauri",
     storage: {
       async get(key) {
-        try {
-          return await invoke<string | null>("tampiloka_secure_get", { key });
-        } catch {
-          return fallback.storage.get(key);
-        }
+        return invoke<string | null>("tampiloka_secure_get", { key });
       },
       async set(key, value) {
-        try {
-          await invoke("tampiloka_secure_set", { key, value });
-        } catch {
-          await fallback.storage.set(key, value);
-        }
+        await invoke("tampiloka_secure_set", { key, value });
       },
       async remove(key) {
-        try {
-          await invoke("tampiloka_secure_remove", { key });
-        } catch {
-          await fallback.storage.remove(key);
-        }
+        await invoke("tampiloka_secure_remove", { key });
       },
     },
     printer: {
@@ -105,7 +93,7 @@ function createCapacitorBridge(): NativeBridge {
           const res = (await plugin.get({ key })) as { value?: string };
           return res?.value ?? null;
         }
-        return fallback.storage.get(key);
+        throw new Error("SECURE_STORAGE_UNAVAILABLE");
       },
       async set(key, value) {
         const plugin = plugins().SecureStoragePlugin;
@@ -113,7 +101,7 @@ function createCapacitorBridge(): NativeBridge {
           await plugin.set({ key, value });
           return;
         }
-        await fallback.storage.set(key, value);
+        throw new Error("SECURE_STORAGE_UNAVAILABLE");
       },
       async remove(key) {
         const plugin = plugins().SecureStoragePlugin;
@@ -121,7 +109,7 @@ function createCapacitorBridge(): NativeBridge {
           await plugin.remove({ key });
           return;
         }
-        await fallback.storage.remove(key);
+        throw new Error("SECURE_STORAGE_UNAVAILABLE");
       },
     },
     printer: {
@@ -186,3 +174,5 @@ export function setNativeBridge(bridge: NativeBridge | null): void {
 
 export * from "./types.js";
 export { createWebBridge } from "./web.js";
+
+export { captureFrame, encodeJpeg, hasFrontCamera, openCamera, stopCamera } from "./media.js";

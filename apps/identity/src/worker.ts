@@ -1,10 +1,14 @@
 import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
+import { sweepNativeDeliveries } from "./native-delivery.js";
+import { nativeDeliveryOptions } from "./native-providers.js";
 import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig } from "./portal.js";
 
-export interface WorkerEnv {
+type NativeProviderEnv = Parameters<typeof nativeDeliveryOptions>[0];
+
+export interface WorkerEnv extends NativeProviderEnv {
   DATABASE_URL: string;
   DATABASE_AUTH_TOKEN?: string;
   BETTER_AUTH_SECRET: string;
@@ -23,18 +27,6 @@ export interface WorkerEnv {
 }
 
 export default {
-  async scheduled(_controller: unknown, env: WorkerEnv): Promise<void> {
-    if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) {
-      throw new Error("Identity screenshot cleanup requires the configured database");
-    }
-    const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
-    try {
-      await purgeExpiredFeedbackScreenshots(db);
-    } finally {
-      client.close();
-    }
-  },
-
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN || !env.BETTER_AUTH_SECRET) {
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
@@ -66,8 +58,28 @@ export default {
       clientLandingDomainSuffixes: env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),
       clientLandingProvisioningKey: env.CLIENT_LANDING_PROVISIONING_KEY,
       introspectionApiKey: env.INTROSPECTION_API_KEY,
+      nativeDelivery: nativeDeliveryOptions(env),
     });
 
     return app.fetch(request);
+  },
+  async scheduled(controller: { cron: string }, env: WorkerEnv) {
+    const options = nativeDeliveryOptions(env);
+    const feedback = controller.cron === "15 * * * *";
+    if (!feedback && !options.publisherKey) return;
+    if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) throw new Error("IDENTITY_DATABASE_UNAVAILABLE");
+    let connection: ReturnType<typeof createIdentityDb> | undefined;
+    try {
+      connection = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
+      const { db } = connection;
+      if (feedback) await purgeExpiredFeedbackScreenshots(db);
+      else await sweepNativeDeliveries(db, options);
+    } catch {
+      const message = feedback ? "FEEDBACK_RETENTION_FAILED" : "NATIVE_DELIVERY_SWEEP_FAILED";
+      console.error(message);
+      throw new Error(message);
+    } finally {
+      connection?.client.close();
+    }
   },
 };

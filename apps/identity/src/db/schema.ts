@@ -426,6 +426,35 @@ export const invitations = sqliteTable(
   (t) => [index("invitations_email_idx").on(t.email)],
 );
 
+export const nativePushDevices = sqliteTable("native_push_devices", {
+  installationId: text("installation_id").primaryKey(),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
+  serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
+  provider: text("provider", { enum: ["fcm", "apns"] }).notNull(),
+  token: text("token").notNull().unique(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
+export const nativeOrderNotices = sqliteTable("native_order_notices", {
+  cursor: integer("cursor").primaryKey({ autoIncrement: true }),
+  eventId: text("event_id").notNull().unique(),
+  orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
+  serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const nativePushDeliveries = sqliteTable("native_push_deliveries", {
+  id: text("id").primaryKey(),
+  eventId: text("event_id").notNull().references(() => nativeOrderNotices.eventId, { onDelete: "cascade" }),
+  installationId: text("installation_id").notNull().references(() => nativePushDevices.installationId, { onDelete: "cascade" }),
+  availableAt: integer("available_at").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  doneAt: integer("done_at"),
+});
+
 export const internalAdminGrants = sqliteTable(
   "internal_admin_grants",
   {

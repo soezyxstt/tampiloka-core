@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { Client } from "@libsql/client";
 
 export async function bootstrapIdentitySchema(client: Client): Promise<void> {
-  for (const name of ["0001_identity", "0002_internal_admin", "0003_client_landings"]) {
+  for (const name of ["0001_identity", "0002_internal_admin", "0003_client_landings", "0004_native_delivery"]) {
     const migration = await readFile(
       new URL(`../../drizzle/${name}.sql`, import.meta.url),
       "utf8",
