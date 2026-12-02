@@ -1,9 +1,13 @@
 import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
+import { sweepNativeDeliveries } from "./native-delivery.js";
+import { nativeDeliveryOptions } from "./native-providers.js";
 import { getPortalConfig } from "./portal.js";
 
-export interface WorkerEnv {
+type NativeProviderEnv = Parameters<typeof nativeDeliveryOptions>[0];
+
+export interface WorkerEnv extends NativeProviderEnv {
   DATABASE_URL: string;
   DATABASE_AUTH_TOKEN?: string;
   BETTER_AUTH_SECRET: string;
@@ -52,8 +56,19 @@ export default {
       workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
       introspectionApiKey: env.INTROSPECTION_API_KEY,
+      nativeDelivery: nativeDeliveryOptions(env),
     });
 
     return app.fetch(request);
+  },
+  async scheduled(_controller: unknown, env: WorkerEnv) {
+    const options = nativeDeliveryOptions(env);
+    if (!options.publisherKey || !env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) return;
+    const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
+    try {
+      await sweepNativeDeliveries(db, options);
+    } finally {
+      client.close();
+    }
   },
 };

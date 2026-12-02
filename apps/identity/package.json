@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "deploy": "wrangler deploy",
+    "pump-push": "tsx src/pump-push.ts",
     "provision": "tsx src/provision.ts"
   },
   "dependencies": {

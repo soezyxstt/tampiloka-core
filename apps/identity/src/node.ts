@@ -5,6 +5,8 @@ import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { sendViaHttp2 } from "./native-apns.js";
+import { nativeDeliveryOptions } from "./native-providers.js";
 import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
@@ -62,6 +64,7 @@ const app = createIdentityApp({
   portal,
   trustedOrigins,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,
+  nativeDelivery: nativeDeliveryOptions(process.env, sendViaHttp2),
 });
 
 serve({ fetch: app.fetch, port }, () => {

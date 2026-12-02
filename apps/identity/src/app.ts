@@ -25,6 +25,8 @@ import {
   type WorkspaceContext,
   type WorkspaceEntry,
 } from "@tampiloka/contracts";
+import { createNativeDeliveryRoutes } from "./native-delivery.js";
+import type { NativeDeliveryOptions } from "./native-providers.js";
 import type { IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
 import { isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
@@ -52,6 +54,7 @@ export interface CreateIdentityAppOptions {
    */
   trustedServiceOrigins?: string[];
   introspectionApiKey?: string;
+  nativeDelivery?: NativeDeliveryOptions;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
 }
@@ -254,6 +257,11 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       },
     };
   }
+
+  app.route("/v1/native", createNativeDeliveryRoutes(db, options.nativeDelivery ?? {}, async request => {
+    if (!/^Bearer\s+\S+$/i.test(request.headers.get("authorization") ?? "")) return null;
+    return (await requireAuthenticatedUser(request))?.user.id ?? null;
+  }));
 
   async function getUserRoleAssignments(
     userId: string,
