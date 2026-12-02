@@ -17,3 +17,4 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile || pnpm install
       - run: pnpm verify
+      - run: node --test .github/scripts/identity-staging.test.mjs

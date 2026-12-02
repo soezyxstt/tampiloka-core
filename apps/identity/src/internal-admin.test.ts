@@ -1,13 +1,14 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { createIdentityApp } from "./app.js";
 import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
-import { internalAdminGrants, user, workspaceFeedbackScreenshots } from "./db/schema.js";
+import { internalAdminGrants, invitations, memberships, roleAssignments, user, workspaceFeedbackScreenshots } from "./db/schema.js";
+import worker from "./worker.js";
 
 const origin = "http://identity.test";
 const consoleOrigin = "http://console.test";
@@ -20,7 +21,8 @@ async function expectJson<T>(response: Response, status: number): Promise<T> {
 
 it("isolates internal capabilities and manages directory, staff, entitlements and private feedback on Identity", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tampiloka-admin-test-"));
-  const { client, db } = createIdentityDb({ url: `file:${join(directory, "identity.db")}` });
+  const databaseUrl = `file:${join(directory, "identity.db")}`;
+  const { client, db } = createIdentityDb({ url: databaseUrl });
   try {
     await bootstrapIdentitySchema(client);
     await bootstrapIdentitySchema(client);
@@ -137,6 +139,25 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
       await request("POST", `/v1/invitations/${invitation.token}/accept`, owner.cookie), 200,
     );
     expect((await request("DELETE", `${orgPath}/role-assignments/${assignment.roleAssignmentId}`, operator.cookie)).status).toBe(409);
+    expect((await request("DELETE", `/v1/role-assignments/${assignment.roleAssignmentId}`, owner.cookie)).status).toBe(409);
+
+    const matchingMember = and(eq(memberships.organizationId, org.id), eq(memberships.userId, owner.id));
+    await db.update(memberships).set({ status: "suspended" }).where(matchingMember);
+    const { invitation: suspendedInvite } = await expectJson<{ invitation: { id: string; token: string } }>(
+      await request("POST", `${orgPath}/invitations`, operator.cookie, {
+        email: "owner@example.test", role: "staff", outletId: outlet.id,
+      }), 201,
+    );
+    const suspendedResult = await request("POST", `/v1/invitations/${suspendedInvite.token}/accept`, owner.cookie);
+    expect(suspendedResult.status).toBe(403);
+    expect(await suspendedResult.json()).toEqual({ error: "MEMBERSHIP_INACTIVE" });
+    const [pendingInvite] = await db.select().from(invitations).where(eq(invitations.id, suspendedInvite.id));
+    expect(pendingInvite?.acceptedAt).toBeNull();
+    const ownerRoles = await db.select({ id: roleAssignments.id }).from(roleAssignments).where(and(
+      eq(roleAssignments.organizationId, org.id), eq(roleAssignments.userId, owner.id),
+    ));
+    expect(ownerRoles).toEqual([{ id: assignment.roleAssignmentId }]);
+    await db.update(memberships).set({ status: "active" }).where(matchingMember);
 
     const entitlement = { code: "selfie-attendance", outletId: null, enabled: true };
     expect((await request("PUT", `${orgPath}/entitlements`, support.cookie, entitlement)).status).toBe(403);
@@ -182,6 +203,34 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
     expect((await request("PATCH", `${inbox}/${receipt.id}`, support.cookie, { resolved: true })).status).toBe(200);
     await db.update(workspaceFeedbackScreenshots).set({ expiresAt: "2000-01-01T00:00:00.000Z" });
     expect((await request("GET", screenshotPath, support.cookie)).status).toBe(404);
+    const retained = await expectJson<{ id: string }>(
+      await request("POST", feedbackPath, owner.cookie, { ...submission, message: "Keep this recent attachment." }), 201,
+    );
+    await worker.scheduled({}, {
+      DATABASE_URL: databaseUrl,
+      DATABASE_AUTH_TOKEN: "local-test-only",
+      BETTER_AUTH_SECRET: "test-signature-key",
+      BETTER_AUTH_URL: origin,
+      PORTAL_REDIRECT_URI: "http://127.0.0.1:5175/auth/callback",
+    });
+    expect(await db.select({ feedbackId: workspaceFeedbackScreenshots.feedbackId }).from(workspaceFeedbackScreenshots))
+      .toEqual([{ feedbackId: retained.id }]);
+
+    const { invitation: secondOwnerInvite } = await expectJson<{ invitation: { token: string } }>(
+      await request("POST", `${orgPath}/invitations`, operator.cookie, { email: "outsider@example.test", role: "owner" }), 201,
+    );
+    const secondOwner = await expectJson<{ roleAssignmentId: string }>(
+      await request("POST", `/v1/invitations/${secondOwnerInvite.token}/accept`, outsider.cookie), 200,
+    );
+    const revocations = await Promise.all([
+      request("DELETE", `/v1/role-assignments/${assignment.roleAssignmentId}`, owner.cookie),
+      request("DELETE", `${orgPath}/role-assignments/${secondOwner.roleAssignmentId}`, operator.cookie),
+    ]);
+    expect(revocations.map((response) => response.status).sort()).toEqual([200, 409]);
+    const remainingOwners = await db.select({ id: roleAssignments.id }).from(roleAssignments).where(and(
+      eq(roleAssignments.organizationId, org.id), eq(roleAssignments.role, "owner"), isNull(roleAssignments.revokedAt),
+    ));
+    expect(remainingOwners).toHaveLength(1);
 
     await db.delete(internalAdminGrants).where(eq(internalAdminGrants.userId, operator.id));
     expect((await request("GET", "/v1/admin/access", operator.cookie)).status).toBe(403);

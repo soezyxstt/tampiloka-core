@@ -28,13 +28,21 @@ async function activeVersion() {
   if (!payload.success || !Array.isArray(deployments)) {
     throw new Error("Cannot inspect the existing staging Worker deployment");
   }
-  if (deployments.length === 0) return "";
-  const versions = deployments[0].versions;
+  const versions = deployments[0]?.versions;
   if (!Array.isArray(versions) || versions.length !== 1 || versions[0].percentage !== 100 ||
       !versionIdPattern.test(versions[0].version_id)) {
     throw new Error("Staging must have one active version before it can be safely replaced");
   }
   return versions[0].version_id;
+}
+
+async function serveVersion(version, message) {
+  const { payload } = await cloudflareRequest("POST", {
+    strategy: "percentage",
+    versions: [{ version_id: version, percentage: 100 }],
+    annotations: { "workers/message": message },
+  });
+  if (!payload.success) throw new Error("Cloudflare declined the staging Worker deployment");
 }
 
 const mode = process.argv[2];
@@ -45,27 +53,29 @@ if (mode === "preflight") {
   if (!/^(libsql|https):\/\//.test(process.env.DATABASE_URL) || process.env.BETTER_AUTH_SECRET.length < 32) {
     throw new Error("Staging requires a remote Turso URL and an Identity secret of at least 32 characters");
   }
-  if (Boolean(process.env.GOOGLE_CLIENT_ID?.trim()) !== Boolean(process.env.GOOGLE_CLIENT_SECRET?.trim())) {
-    throw new Error("Configure both staging Google settings together");
+  const google = process.env.GOOGLE_SIGN_IN_ENABLED;
+  if (google !== "true" && google !== "false") throw new Error("Set GOOGLE_SIGN_IN_ENABLED to true or false");
+  if (google === "true" && (!process.env.GOOGLE_CLIENT_ID?.trim() || !process.env.GOOGLE_CLIENT_SECRET?.trim())) {
+    throw new Error("Configure both staging Google settings when Google sign-in is enabled");
   }
   process.stdout.write(await activeVersion());
-} else if (mode === "rollback") {
-  const { PREVIOUS_VERSION: previous, DEPLOYED_VERSION: deployed } = process.env;
-  if (!previous) {
-    console.log("This was the first staging deployment. There is no previous version to restore.");
-  } else {
-    if (!versionIdPattern.test(previous) || !versionIdPattern.test(deployed ?? "") ||
-        previous === deployed || await activeVersion() !== deployed) {
-      throw new Error("Staging no longer matches this workflow's deployed version. Inspect deployment history before restoring it.");
-    }
-    const { payload } = await cloudflareRequest("POST", {
-      strategy: "percentage",
-      versions: [{ version_id: previous, percentage: 100 }],
-      annotations: { "workers/message": "Restore staging after failed Identity smoke checks" },
-    });
-    if (!payload.success) throw new Error("Cloudflare declined the staging rollback. Inspect the deployment and secret changes.");
+} else if (mode === "bootstrap") {
+  if (await activeVersion() !== "") throw new Error("The staging Worker already exists. Restart the release.");
+} else if (mode === "activate" || mode === "rollback") {
+  const { PREVIOUS_VERSION: previous, CANDIDATE_VERSION: candidate } = process.env;
+  if (!versionIdPattern.test(previous ?? "") || !versionIdPattern.test(candidate ?? "") || previous === candidate) {
+    throw new Error("Staging version IDs are missing or invalid");
+  }
+  const current = await activeVersion();
+  if (mode === "activate") {
+    if (current !== previous) throw new Error("The staging version changed after preflight. Restart the release.");
+    await serveVersion(candidate, "Activate tested Identity staging candidate");
+  } else if (current === candidate) {
+    await serveVersion(previous, "Restore staging after a failed Identity release");
     console.log(`Restored staging Worker version ${previous}`);
+  } else if (current !== previous) {
+    throw new Error("Staging no longer matches this workflow's candidate. Inspect deployment history before restoring it.");
   }
 } else {
-  throw new Error("Choose preflight or rollback");
+  throw new Error("Choose preflight, bootstrap, activate, or rollback");
 }

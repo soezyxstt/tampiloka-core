@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
-import { and, eq, inArray, isNull, lte } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   oauthProviderAuthServerMetadata,
@@ -45,7 +45,8 @@ import { isTrustedWriteOrigin, readInput } from "./request.js";
 import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
 import { getWorkspaceFeatures } from "./workspace-features.js";
 import { issueWorkspaceInvitation } from "./workspace-invitations.js";
-import { isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
+import { revokeWorkspaceRole } from "./workspace-role-revocation.js";
+import { isNativeOrigin, isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
 import {
   invitations,
   memberships,
@@ -63,6 +64,7 @@ export interface CreateIdentityAppOptions {
   auth: IdentityAuth;
   issuer?: string;
   portal?: PortalConfig;
+  workerVersion?: string;
   trustedOrigins?: string[];
   /**
    * Allowed origins/host patterns for `service_instances.baseUrl` registration.
@@ -75,6 +77,10 @@ export interface CreateIdentityAppOptions {
   introspectionApiKey?: string;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
+}
+
+function isNativeTokenRoute(path: string): boolean {
+  return path === "/api/auth/oauth2/token" || path === "/api/auth/oauth2/revoke";
 }
 
 function safeParseJson<T>(raw: string, fallback: T): T {
@@ -145,9 +151,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     options.requireVerifiedEmailForInvites ?? true;
   const app = new Hono();
 
-  app.use(
-    "*",
-    cors({
+  const nativeCors = cors({
+    origin: (origin) => isNativeOrigin(origin) ? origin : "",
+    allowHeaders: ["Content-Type", "Authorization"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+  });
+  const webCors = cors({
       origin: (origin) => {
         if (!origin) return origin;
         if (!options.trustedOrigins) {
@@ -162,8 +171,22 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         "x-tampiloka-introspect-key",
       ],
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    }),
-  );
+  });
+  app.use("*", async (c, next) => {
+    if (!isNativeOrigin(c.req.header("Origin"))) return webCors(c, next);
+    const method = c.req.method === "OPTIONS" ? c.req.header("Access-Control-Request-Method") : c.req.method;
+    const permitted = (isNativeTokenRoute(c.req.path) && method === "POST") ||
+      (c.req.path === "/v1/me/workspaces" && method === "GET") ||
+      (method === "POST" && /^\/v1\/organizations\/[^/]+\/feedback$/.test(c.req.path));
+    if (!permitted) return c.json({ error: "FORBIDDEN" }, 403);
+    return nativeCors(c, async () => {
+      if (c.req.header("Cookie")) {
+        c.res = c.json({ error: "UNAUTHORIZED" }, 401);
+        return;
+      }
+      await next();
+    });
+  });
 
   app.get("/health", (c) =>
     c.json({ ok: true, service: "tampiloka-identity" }),
@@ -171,6 +194,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
   app.get("/ready", async (c) => {
     c.header("Cache-Control", "no-store");
+    if (options.workerVersion) c.header("X-Tampiloka-Worker-Version", options.workerVersion);
     try {
       if (options.portal && await isPortalReady(db, options.portal)) {
         return c.json({ ok: true, service: "tampiloka-identity" });
@@ -198,7 +222,14 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   });
 
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)
-  app.all("/api/auth/*", (c) => auth.handler(c.req.raw));
+  app.all("/api/auth/*", (c) => {
+    if (!isNativeOrigin(c.req.header("Origin"))) return auth.handler(c.req.raw);
+    // Native token/revoke requests use public-client PKCE credentials. The
+    // exact Origin and absence of cookies were checked before this handler.
+    const headers = new Headers(c.req.raw.headers);
+    headers.delete("Origin");
+    return auth.handler(new Request(c.req.raw, { headers }));
+  });
 
   /**
    * Authenticates caller via EITHER:
@@ -257,6 +288,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       }
     }
 
+    if (isNativeOrigin(req.headers.get("origin"))) return null;
     // 2. Fallback to Better Auth cookie session
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session?.user) return null;
@@ -274,8 +306,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   async function getUserRoleAssignments(
     userId: string,
     organizationId?: string,
+    database: Pick<IdentityDb, "select"> = db,
   ): Promise<RoleAssignment[]> {
-    const rows = await db
+    const rows = await database
       .select({ assignment: roleAssignments })
       .from(roleAssignments)
       .innerJoin(memberships, and(
@@ -779,6 +812,13 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         return { error: "INVITATION_INVALID" as const, status: 404 as const };
       }
 
+      const [member] = await tx.select({ status: memberships.status }).from(memberships).where(and(
+        eq(memberships.organizationId, inv.organizationId), eq(memberships.userId, authCtx.user.id),
+      ));
+      if (member && member.status !== "active") {
+        return { error: "MEMBERSHIP_INACTIVE" as const, status: 403 as const };
+      }
+
       await tx
         .insert(memberships)
         .values({
@@ -905,41 +945,24 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
-    const roleId = c.req.param("id");
-    const [target] = await db
-      .select()
-      .from(roleAssignments)
-      .where(eq(roleAssignments.id, roleId));
-
-    if (!target) return c.json({ error: "NOT_FOUND" }, 404);
-
-    const callerAssignments = await getUserRoleAssignments(
-      authCtx.user.id,
-      target.organizationId,
-    );
-    const access = evaluateRoleAccess({
-      assignments: callerAssignments,
-      organizationId: target.organizationId,
-      outletId: target.outletId ?? null,
-      serviceInstanceId: target.serviceInstanceId ?? null,
-      requireOrgWide: !target.outletId && !target.serviceInstanceId,
-      allowedRoles: ["owner", "admin"],
+    const result = await revokeWorkspaceRole(db, {
+      assignmentId: c.req.param("id"),
+      authorize: async (tx, target) => {
+        const assignments = await getUserRoleAssignments(authCtx.user.id, target.organizationId, tx);
+        const access = evaluateRoleAccess({
+          assignments,
+          organizationId: target.organizationId,
+          outletId: target.outletId,
+          serviceInstanceId: target.serviceInstanceId,
+          requireOrgWide: !target.outletId && !target.serviceInstanceId,
+          allowedRoles: ["owner", "admin"],
+        });
+        return !!access.matchedAssignment &&
+          canRevokeRole(access.matchedAssignment.role, target.role as TampilokaRole);
+      },
     });
-    if (
-      !access.allowed ||
-      !access.matchedAssignment ||
-      !canRevokeRole(access.matchedAssignment.role, target.role as TampilokaRole)
-    ) {
-      return c.json({ error: "FORBIDDEN" }, 403);
-    }
-
-    const revokedAt = new Date().toISOString();
-    await db
-      .update(roleAssignments)
-      .set({ revokedAt })
-      .where(eq(roleAssignments.id, roleId));
-
-    return c.json({ revoked: true, id: roleId, revokedAt });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ revoked: true, ...result });
   });
 
   app.post("/v1/organizations/:orgId/feedback", bodyLimit({ maxSize: 370_000 }), async (c) => {
@@ -967,8 +990,6 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const { screenshot, device, appVersion, source, message } = input.data;
     const now = new Date();
     await db.transaction(async (tx) => {
-      await tx.delete(workspaceFeedbackScreenshots)
-        .where(lte(workspaceFeedbackScreenshots.expiresAt, now.toISOString()));
       await tx.insert(workspaceFeedback).values({
         id, organizationId: orgId, submittedByUserId: authCtx.user.id, source, message,
         appVersion, deviceJson: device ? JSON.stringify(device) : null, createdAt: now.toISOString(),

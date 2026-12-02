@@ -1,10 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { serve } from "@hono/node-server";
-import { createIdentityAuth } from "./auth.js";
+import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
@@ -32,6 +33,12 @@ const { client, db } = createIdentityDb({
 
 await bootstrapIdentitySchema(client);
 
+setInterval(() => {
+  void purgeExpiredFeedbackScreenshots(db).catch(() => {
+    console.error("Identity screenshot cleanup failed");
+  });
+}, 3_600_000).unref();
+
 const trustedOrigins = (
   process.env.TRUSTED_ORIGINS ??
   "http://127.0.0.1:3000,http://127.0.0.1:3002,http://127.0.0.1:5173,http://127.0.0.1:5175,http://localhost:3000,http://localhost:3002,http://localhost:5173,http://localhost:5175"
@@ -48,13 +55,11 @@ const auth = createIdentityAuth({
   trustedOrigins,
   loginPage: process.env.LOGIN_PAGE_URL,
   consentPage: process.env.CONSENT_PAGE_URL,
-  google:
-    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
-      ? {
-          clientId: process.env.GOOGLE_CLIENT_ID,
-          clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        }
-      : undefined,
+  google: getEnabledGoogleProvider({
+    GOOGLE_SIGN_IN_ENABLED: process.env.GOOGLE_SIGN_IN_ENABLED,
+    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+  }),
 });
 
 const app = createIdentityApp({

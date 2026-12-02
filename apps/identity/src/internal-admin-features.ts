@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { EntitlementCodeSchema, FeedbackDeviceSchema } from "@tampiloka/contracts";
 import type { IdentityDb } from "./db/index.js";
@@ -70,7 +70,6 @@ export function registerAdminFeatures(app: AdminRoutes, db: IdentityDb, requireG
     const offset = z.coerce.number().int().min(0).max(1_000_000).catch(0).parse(c.req.query("offset"));
     const pageSize = 50;
     const now = new Date().toISOString();
-    await db.delete(workspaceFeedbackScreenshots).where(lte(workspaceFeedbackScreenshots.expiresAt, now));
     const rows = await db.select({
       id: workspaceFeedback.id, source: workspaceFeedback.source, message: workspaceFeedback.message,
       createdAt: workspaceFeedback.createdAt, resolvedAt: workspaceFeedback.resolvedAt,

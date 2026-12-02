@@ -22,13 +22,17 @@ pnpm dev:identity    # jalankan server identity lokal di http://127.0.0.1:8788
 
 Mode Node memakai SQLite lokal (`file:.data/identity.db`) secara default. Untuk database Turso, gunakan `infisical run` dengan project, environment, dan folder Identity Tampiloka yang sudah dikonfirmasi. Simpan nilai `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `BETTER_AUTH_SECRET`, dan `INTROSPECTION_API_KEY` di environment tersebut.
 
-Workflow **Deploy Identity staging** dijalankan manual melalui GitHub Actions. Workflow ini memakai environment GitHub `staging` yang terhubung dengan konfigurasi Infisical, Worker `tampiloka-identity-staging`, serta origin `https://auth-staging.tampiloka.site`. Siapkan database Turso terpisah, kredensial Cloudflare untuk Worker staging, dan izin domain sebelum dispatch. Jika login Google digunakan, isi kedua pengaturan Google dan daftarkan `https://auth-staging.tampiloka.site/api/auth/callback/google` di Google OAuth.
+Workflow **Deploy Identity staging** dijalankan manual melalui GitHub Actions. Workflow ini memakai environment GitHub `staging` yang terhubung dengan konfigurasi Infisical, Worker `tampiloka-identity-staging`, serta origin `https://auth-staging.tampiloka.site`. Siapkan database Turso terpisah, kredensial Cloudflare untuk Worker staging, dan izin domain sebelum dispatch. Untuk mengaktifkan login Google, set `GOOGLE_SIGN_IN_ENABLED=true`, isi kedua pengaturan Google, dan daftarkan `https://auth-staging.tampiloka.site/api/auth/callback/google` di Google OAuth. Nilai `false` menonaktifkan login Google setelah deploy, termasuk ketika Cloudflare masih menyimpan kredensial Google dari versi sebelumnya.
 
-Workflow memeriksa konfigurasi dan mencatat versi Worker staging yang aktif sebelum migrasi. Jika pemeriksaan publik sesudah deploy gagal, workflow mengembalikan versi sebelumnya selama versi yang baru dibuat masih aktif. Deploy pertama tidak memiliki versi untuk dipulihkan. Jika Cloudflare menolak rollback karena binding berubah, periksa riwayat deploy dan terapkan versi kode yang diketahui baik dengan binding yang berlaku. Rollback Worker tidak memulihkan database Turso.
+Workflow memeriksa konfigurasi dan mencatat versi Worker staging yang aktif sebelum migrasi. Saat Worker belum ada, workflow membuat versi awal yang privat dan mengembalikan HTTP 503. Versi kandidat diunggah dan ID-nya dicatat sebelum aktivasi. Jika aktivasi, pengaitan domain, atau pemeriksaan publik gagal, workflow memulihkan versi sebelumnya selama kandidat masih aktif. Jika Cloudflare menolak rollback karena binding berubah, periksa riwayat deploy dan terapkan versi kode yang diketahui baik dengan binding yang berlaku. Rollback versi Worker tidak memulihkan database Turso atau pengaitan domain.
 
-Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di `apps/identity/drizzle/` dan mendaftarkan portal first-party `tampiloka-app` untuk `PORTAL_REDIRECT_URI`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan registrasi portal pada database.
+Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di `apps/identity/drizzle/` dan mendaftarkan dua client first-party. Client web `tampiloka-app` memakai `PORTAL_REDIRECT_URI`. Client native `tampiloka-app-native` memakai `tampiloka://auth/callback`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan kedua registrasi pada database.
 
-Client web meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`, dan menggunakan S256 PKCE. Discovery tersedia di `/.well-known/openid-configuration`. Registrasi first-party menggunakan satu callback web yang persis sama dengan konfigurasi portal. Client native memerlukan registrasi callback tersendiri.
+Kedua client publik memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
+
+WebView mengirim permintaan tanpa cookie ke endpoint token dan revocation OAuth, serta memakai access token Bearer untuk `/v1/me/workspaces` dan pengiriman masukan organisasi. Halaman login dan sesi berbasis cookie hanya menggunakan origin web tepercaya.
+
+`pnpm --filter @tampiloka/identity test --testNamePattern native` menjalankan alur otorisasi, callback, pertukaran kode, refresh, CORS, dan akses workspace dengan Better Auth serta database SQLite lokal. Pembukaan aplikasi dari browser sistem dan origin WebView pada perangkat perlu diuji dengan aplikasi yang terpasang.
 
 Untuk menjalankan PKCE dengan database SQLite dan portal lokal, gunakan host loopback yang sama untuk Identity, halaman masuk dan portal.
 
@@ -72,9 +76,9 @@ token Identity milik anggota aktif. Kirim `source` (`web`, `mobile`, atau
 `appVersion`, `device` berisi `os`, `osVersion`, dan `model`, serta
 `screenshot` berisi `mimeType` dan `dataBase64`. Lampiran PNG atau JPEG
 dibatasi 256 KiB dan unduhannya hanya tersedia untuk petugas masukan selama
-30 hari. Identity membersihkan lampiran kedaluwarsa saat menerima atau
-memuat masukan. Gunakan `submitWorkspaceFeedback` dari SDK untuk access token
-seluler atau desktop.
+30 hari. Identity membersihkan lampiran kedaluwarsa setiap jam, termasuk
+ketika tidak ada permintaan. Gunakan `submitWorkspaceFeedback` dari SDK
+untuk access token seluler atau desktop.
 
 Introspection untuk akses aktif juga menyediakan geofence dan add-on efektif.
 Produk tetap menentukan cara menggunakan informasi tersebut.

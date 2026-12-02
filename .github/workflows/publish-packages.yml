@@ -2,28 +2,73 @@ name: Publish Packages
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish archives to the configured GitHub Packages registry
+        type: boolean
+        default: false
   release:
     types: [published]
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  package:
+    name: Build and verify package archives
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - run: node --test scripts/publish-packages.test.mjs
+      - name: Pack the verified workspace packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/core-packages"
+          pnpm -r --filter "./packages/*" --fail-if-no-match pack --pack-destination "$RUNNER_TEMP/core-packages"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-packages
+          path: ${{ runner.temp }}/core-packages/*.tgz
+          if-no-files-found: error
+      - name: Report GitHub Packages namespace mismatch
+        if: github.repository_owner != 'tampiloka'
+        run: echo "::notice::Registry publishing requires the GitHub repository owner to match the @tampiloka package namespace."
+
+  publish:
+    name: Publish to GitHub Packages
+    needs: package
+    if: github.repository_owner == 'tampiloka' && (github.event_name == 'release' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: core-package-registry
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://npm.pkg.github.com"
           scope: "@tampiloka"
-          cache: pnpm
-      - run: pnpm install
-      - run: pnpm verify
-      - name: Publish @tampiloka packages to GitHub Packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-packages
+          path: ${{ runner.temp }}/core-packages
+      - name: Publish verified archives
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm -r --filter "./packages/*" publish --no-git-checks
+        run: node scripts/publish-packages.mjs https://npm.pkg.github.com/ "$RUNNER_TEMP"/core-packages/*.tgz
