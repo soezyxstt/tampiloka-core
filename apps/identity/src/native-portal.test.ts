@@ -120,9 +120,28 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
     expect([decodeJwt(tokens.access_token).aud].flat()).toContain(portal.issuer);
     const refresh = await tokenRequest({ grant_type: "refresh_token", refresh_token: tokens.refresh_token });
     expect(refresh.status).toBe(200);
+    const accessToken = (await refresh.json() as typeof tokens).access_token;
+    for (const [path, method] of [
+      ["/v1/native/orders", "GET"],
+      ["/v1/native/devices", "POST"],
+      ["/v1/native/devices/b5b37b18-e1a9-48b6-b50d-6a5a98ce5686", "DELETE"],
+    ]) {
+      const check = await request(path, { method: "OPTIONS", headers: {
+        origin: nativeOrigin, "access-control-request-method": method,
+        "access-control-request-headers": "authorization,content-type",
+      } });
+      expect(check.status).toBe(204);
+      expect(check.headers.get("access-control-allow-origin")).toBe(nativeOrigin);
+      expect(check.headers.has("access-control-allow-credentials")).toBe(false);
+      expect((await request(path, { method, headers: { origin: nativeOrigin } })).status).toBe(401);
+    }
+    const feed = "/v1/native/orders?orgId=unknown&outletId=unknown&serviceId=unknown";
+    expect((await request(feed, { headers: { origin: nativeOrigin, authorization: `Bearer ${accessToken}` } })).status).toBe(403);
+    expect((await request(feed, { headers: { origin: nativeOrigin, authorization: `Bearer ${accessToken}`, cookie: "session=fixture" } })).status).toBe(401);
+    expect((await request("/v1/native/orders", { method: "POST", headers: { origin: nativeOrigin } })).status).toBe(403);
     const workspaces = await request("/v1/me/workspaces", { headers: {
       origin: nativeOrigin,
-      authorization: `Bearer ${(await refresh.json() as typeof tokens).access_token}`,
+      authorization: `Bearer ${accessToken}`,
     } });
     expect(workspaces.status).toBe(200);
     expect(workspaces.headers.get("access-control-allow-origin")).toBe(nativeOrigin);

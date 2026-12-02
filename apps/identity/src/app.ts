@@ -138,7 +138,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   const nativeCors = cors({
     origin: (origin) => isNativeOrigin(origin) ? origin : "",
     allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["GET", "POST", "OPTIONS"],
+    allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
   });
   const webCors = cors({
       origin: (origin) => {
@@ -160,7 +160,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     if (!isNativeOrigin(c.req.header("Origin"))) return webCors(c, next);
     const method = c.req.method === "OPTIONS" ? c.req.header("Access-Control-Request-Method") : c.req.method;
     const permitted = (isNativeTokenRoute(c.req.path) && method === "POST") ||
-      (c.req.path === "/v1/me/workspaces" && method === "GET");
+      (c.req.path === "/v1/me/workspaces" && method === "GET") ||
+      (c.req.path === "/v1/native/orders" && method === "GET") ||
+      (c.req.path === "/v1/native/devices" && method === "POST") ||
+      (method === "DELETE" && /^\/v1\/native\/devices\/[\da-f-]+$/i.test(c.req.path));
     if (!permitted) return c.json({ error: "FORBIDDEN" }, 403);
     return nativeCors(c, async () => {
       if (c.req.header("Cookie")) {

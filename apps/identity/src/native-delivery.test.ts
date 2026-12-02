@@ -2,14 +2,33 @@ import { createHmac } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
-import { createIdentityDb } from "./db/index.js";
+import { createIdentityDb, type IdentityDb } from "./db/index.js";
 import { memberships, nativeOrderNotices, nativePushDeliveries, organizations, outlets, roleAssignments, serviceInstances, user } from "./db/schema.js";
 import { createNativeDeliveryRoutes } from "./native-delivery.js";
 
 describe("native order delivery scope", () => {
+  it("redacts credentials even when a thrown exception embeds them", async () => {
+    const sensitive = "fixture-bearer-and-push-token";
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const endpoint = createNativeDeliveryRoutes({} as IdentityDb, {}, async () => {
+        throw new Error(`Database debug message: ${sensitive}`);
+      });
+      const response = await endpoint.request("/devices", {
+        method: "POST",
+        headers: { authorization: `Bearer ${sensitive}` },
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "NATIVE_DELIVERY_UNAVAILABLE" });
+      expect(logs.mock.calls).toEqual([["NATIVE_DELIVERY_UNAVAILABLE"]]);
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
   it("queues one notice, excludes other outlets, and revokes a reader immediately", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tampiloka-notices-"));
     const { db, client } = createIdentityDb({ url: `file:${join(directory, "identity.db")}` });
