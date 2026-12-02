@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { EntitlementCodeSchema, OutletGeofenceSchema } from "./admin.js";
 import { TampilokaRoleSchema } from "./identity.js";
 
 export const TampilokaJwtClaimsSchema = z.object({
@@ -30,6 +31,8 @@ export const AccessIntrospectResponseSchema = z.object({
   role: TampilokaRoleSchema.nullable(),
   permissions: z.array(z.string()),
   reason: z.string().optional(),
+  entitlements: z.array(EntitlementCodeSchema).optional(),
+  geofence: OutletGeofenceSchema.nullable().optional(),
 });
 export type AccessIntrospectResponse = z.infer<
   typeof AccessIntrospectResponseSchema

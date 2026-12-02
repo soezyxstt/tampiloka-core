@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { bodyLimit } from "hono/body-limit";
+import { and, eq, inArray, isNull, lte } from "drizzle-orm";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   oauthProviderAuthServerMetadata,
@@ -13,6 +14,7 @@ import {
   CreateOutletInputSchema,
   CreateRoleAssignmentInputSchema,
   CreateServiceInstanceInputSchema,
+  WorkspaceFeedbackInputSchema,
   canRevokeRole,
   evaluateRoleAccess,
   evaluateRoleGrantPermission,
@@ -27,6 +29,11 @@ import {
 } from "@tampiloka/contracts";
 import type { IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
+import { createInternalAdmin } from "./internal-admin.js";
+import { isTrustedWriteOrigin, readInput } from "./request.js";
+import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
+import { getWorkspaceFeatures } from "./workspace-features.js";
+import { issueWorkspaceInvitation } from "./workspace-invitations.js";
 import { isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
 import {
   invitations,
@@ -36,6 +43,8 @@ import {
   roleAssignments,
   serviceInstances,
   user as userTable,
+  workspaceFeedback,
+  workspaceFeedbackScreenshots,
 } from "./db/schema.js";
 
 export interface CreateIdentityAppOptions {
@@ -53,10 +62,6 @@ export interface CreateIdentityAppOptions {
   introspectionApiKey?: string;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
-}
-
-function generateId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
 }
 
 function safeParseJson<T>(raw: string, fallback: T): T {
@@ -648,40 +653,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
-    const now = new Date();
-    const expiresAt = new Date(
-      now.getTime() + parsed.data.expiresInHours * 3600 * 1000,
-    ).toISOString();
-    const id = generateId("inv");
-    const token = generateId("tok");
-
-    await db.insert(invitations).values({
-      id,
-      organizationId: orgId,
-      email: parsed.data.email.toLowerCase(),
-      outletId: parsed.data.outletId ?? null,
-      serviceInstanceId: parsed.data.serviceInstanceId ?? null,
-      role: parsed.data.role,
-      token,
-      invitedByUserId: authCtx.user.id,
-      expiresAt,
-      acceptedAt: null,
-      revokedAt: null,
-      createdAt: now.toISOString(),
-    });
-
-    return c.json(
-      {
-        id,
-        token,
-        organizationId: orgId,
-        email: parsed.data.email.toLowerCase(),
-        outletId: parsed.data.outletId ?? null,
-        role: parsed.data.role,
-        expiresAt,
-      },
-      201,
-    );
+    if (!await isActiveWorkspaceScope(db, orgId, parsed.data)) {
+      return c.json({ error: "INVALID_WORKSPACE_SCOPE" }, 400);
+    }
+    const { serviceInstanceId: _serviceInstanceId, ...invitation } =
+      await issueWorkspaceInvitation(db, orgId, authCtx.user.id, parsed.data);
+    return c.json(invitation, 201);
   });
 
   // -------------------------------------------------------------------------
@@ -723,6 +700,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
           error: "INVITATION_EMAIL_MISMATCH" as const,
           status: 403 as const,
         };
+      }
+
+      if (!await isActiveWorkspaceScope(tx, inv.organizationId, inv)) {
+        return { error: "INVITATION_INVALID" as const, status: 404 as const };
       }
 
       await tx
@@ -809,6 +790,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
+    if (!await isActiveWorkspaceScope(db, orgId, parsed.data)) {
+      return c.json({ error: "INVALID_WORKSPACE_SCOPE" }, 400);
+    }
+
     const now = new Date().toISOString();
     const roleId = generateId("role");
 
@@ -883,6 +868,57 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     return c.json({ revoked: true, id: roleId, revokedAt });
   });
+
+  app.post("/v1/organizations/:orgId/feedback", bodyLimit({ maxSize: 370_000 }), async (c) => {
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
+    if (!/^Bearer\s+/i.test(c.req.header("authorization") ?? "") &&
+        !isTrustedWriteOrigin(c.req.raw, options.trustedOrigins ?? [])) {
+      return c.json({ error: "ORIGIN_FORBIDDEN" }, 403);
+    }
+    const input = WorkspaceFeedbackInputSchema.safeParse(await readInput(c.req.raw));
+    if (!input.success) return c.json({ error: "VALIDATION_ERROR" }, 400);
+    const orgId = c.req.param("orgId");
+    const [membership] = await db.select({ id: memberships.id }).from(memberships)
+      .innerJoin(organizations, eq(organizations.id, memberships.organizationId))
+      .innerJoin(roleAssignments, and(
+        eq(roleAssignments.organizationId, memberships.organizationId),
+        eq(roleAssignments.userId, memberships.userId),
+      ))
+      .where(and(
+        eq(memberships.organizationId, orgId), eq(memberships.userId, authCtx.user.id),
+        eq(memberships.status, "active"), eq(organizations.status, "active"), isNull(roleAssignments.revokedAt),
+      )).limit(1);
+    if (!membership) return c.json({ error: "FORBIDDEN" }, 403);
+    const id = generateId("feedback");
+    const { screenshot, device, appVersion, source, message } = input.data;
+    const now = new Date();
+    await db.transaction(async (tx) => {
+      await tx.delete(workspaceFeedbackScreenshots)
+        .where(lte(workspaceFeedbackScreenshots.expiresAt, now.toISOString()));
+      await tx.insert(workspaceFeedback).values({
+        id, organizationId: orgId, submittedByUserId: authCtx.user.id, source, message,
+        appVersion, deviceJson: device ? JSON.stringify(device) : null, createdAt: now.toISOString(),
+      });
+      if (screenshot) {
+        await tx.insert(workspaceFeedbackScreenshots).values({
+          ...screenshot,
+          feedbackId: id,
+          expiresAt: new Date(now.getTime() + 30 * 24 * 3_600_000).toISOString(),
+        });
+      }
+    });
+    return c.json({ id }, 201);
+  });
+
+  app.route("/v1/admin", createInternalAdmin({
+    db,
+    authenticate: (request) => request.headers.has("authorization")
+      ? Promise.resolve(null)
+      : requireAuthenticatedUser(request),
+    trustedOrigins: options.trustedOrigins ?? [],
+    trustServiceUrl: (url) => isTrustedServiceUrl(url, options.trustedServiceOrigins),
+  }));
 
   // -------------------------------------------------------------------------
   // POST /v1/access/introspect (service-to-service access & revocation check)
@@ -996,6 +1032,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       role: result.matchedAssignment?.role ?? null,
       permissions: result.matchedAssignment?.permissions ?? [],
       reason: result.reason,
+      ...(result.allowed
+        ? await getWorkspaceFeatures(db, parsed.data.organizationId, parsed.data.outletId)
+        : {}),
     });
   });
 

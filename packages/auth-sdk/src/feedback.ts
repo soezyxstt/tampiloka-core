@@ -1,0 +1,22 @@
+import { WorkspaceFeedbackInputSchema, type WorkspaceFeedbackInput } from "@tampiloka/contracts";
+
+export async function submitWorkspaceFeedback(options: {
+  identityBaseUrl: string;
+  organizationId: string;
+  accessToken: string;
+  feedback: WorkspaceFeedbackInput;
+  fetchImpl?: typeof fetch;
+}): Promise<{ id: string }> {
+  const response = await (options.fetchImpl ?? fetch)(
+    new URL(`/v1/organizations/${encodeURIComponent(options.organizationId)}/feedback`, options.identityBaseUrl),
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${options.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify(WorkspaceFeedbackInputSchema.parse(options.feedback)),
+    },
+  );
+  if (!response.ok) throw new Error(`Failed to send feedback (${response.status})`);
+  const { id } = await response.json() as { id?: unknown };
+  if (typeof id !== "string" || !id) throw new Error("Invalid feedback receipt");
+  return { id };
+}
