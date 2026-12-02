@@ -61,9 +61,10 @@ export async function isPortalReady(
       AND client.redirect_uris = ${JSON.stringify([redirectUri])}
   )`), sql` OR `);
   const result = await db.get<{ ready: number }>(sql`
-    SELECT EXISTS (
-      SELECT 1 FROM identity_migrations WHERE version = '0001_identity'
-    ) AND (
+    SELECT (
+      SELECT count(*) FROM identity_migrations
+      WHERE version IN ('0001_identity', '0002_internal_admin')
+    ) = 2 AND (
       SELECT count(*) FROM oauth_client AS client
       JOIN oauth_client_resource AS link ON link.client_id = client.client_id
       JOIN oauth_resource AS resource ON resource.identifier = link.resource_id

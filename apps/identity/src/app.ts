@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { bodyLimit } from "hono/body-limit";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
@@ -13,6 +14,7 @@ import {
   CreateOutletInputSchema,
   CreateRoleAssignmentInputSchema,
   CreateServiceInstanceInputSchema,
+  WorkspaceFeedbackInputSchema,
   canRevokeRole,
   evaluateRoleAccess,
   evaluateRoleGrantPermission,
@@ -27,6 +29,12 @@ import {
 } from "@tampiloka/contracts";
 import type { IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
+import { createInternalAdmin } from "./internal-admin.js";
+import { isTrustedWriteOrigin, readInput } from "./request.js";
+import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
+import { getWorkspaceFeatures } from "./workspace-features.js";
+import { issueWorkspaceInvitation } from "./workspace-invitations.js";
+import { revokeWorkspaceRole } from "./workspace-role-revocation.js";
 import { isNativeOrigin, isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
 import {
   invitations,
@@ -36,6 +44,8 @@ import {
   roleAssignments,
   serviceInstances,
   user as userTable,
+  workspaceFeedback,
+  workspaceFeedbackScreenshots,
 } from "./db/schema.js";
 
 export interface CreateIdentityAppOptions {
@@ -54,10 +64,6 @@ export interface CreateIdentityAppOptions {
   introspectionApiKey?: string;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
-}
-
-function generateId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
 }
 
 function isNativeTokenRoute(path: string): boolean {
@@ -157,7 +163,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     if (!isNativeOrigin(c.req.header("Origin"))) return webCors(c, next);
     const method = c.req.method === "OPTIONS" ? c.req.header("Access-Control-Request-Method") : c.req.method;
     const permitted = (isNativeTokenRoute(c.req.path) && method === "POST") ||
-      (c.req.path === "/v1/me/workspaces" && method === "GET");
+      (c.req.path === "/v1/me/workspaces" && method === "GET") ||
+      (method === "POST" && /^\/v1\/organizations\/[^/]+\/feedback$/.test(c.req.path));
     if (!permitted) return c.json({ error: "FORBIDDEN" }, 403);
     return nativeCors(c, async () => {
       if (c.req.header("Cookie")) {
@@ -286,8 +293,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   async function getUserRoleAssignments(
     userId: string,
     organizationId?: string,
+    database: Pick<IdentityDb, "select"> = db,
   ): Promise<RoleAssignment[]> {
-    const rows = await db
+    const rows = await database
       .select({ assignment: roleAssignments })
       .from(roleAssignments)
       .innerJoin(memberships, and(
@@ -678,40 +686,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
-    const now = new Date();
-    const expiresAt = new Date(
-      now.getTime() + parsed.data.expiresInHours * 3600 * 1000,
-    ).toISOString();
-    const id = generateId("inv");
-    const token = generateId("tok");
-
-    await db.insert(invitations).values({
-      id,
-      organizationId: orgId,
-      email: parsed.data.email.toLowerCase(),
-      outletId: parsed.data.outletId ?? null,
-      serviceInstanceId: parsed.data.serviceInstanceId ?? null,
-      role: parsed.data.role,
-      token,
-      invitedByUserId: authCtx.user.id,
-      expiresAt,
-      acceptedAt: null,
-      revokedAt: null,
-      createdAt: now.toISOString(),
-    });
-
-    return c.json(
-      {
-        id,
-        token,
-        organizationId: orgId,
-        email: parsed.data.email.toLowerCase(),
-        outletId: parsed.data.outletId ?? null,
-        role: parsed.data.role,
-        expiresAt,
-      },
-      201,
-    );
+    if (!await isActiveWorkspaceScope(db, orgId, parsed.data)) {
+      return c.json({ error: "INVALID_WORKSPACE_SCOPE" }, 400);
+    }
+    const { serviceInstanceId: _serviceInstanceId, ...invitation } =
+      await issueWorkspaceInvitation(db, orgId, authCtx.user.id, parsed.data);
+    return c.json(invitation, 201);
   });
 
   // -------------------------------------------------------------------------
@@ -753,6 +733,17 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
           error: "INVITATION_EMAIL_MISMATCH" as const,
           status: 403 as const,
         };
+      }
+
+      if (!await isActiveWorkspaceScope(tx, inv.organizationId, inv)) {
+        return { error: "INVITATION_INVALID" as const, status: 404 as const };
+      }
+
+      const [member] = await tx.select({ status: memberships.status }).from(memberships).where(and(
+        eq(memberships.organizationId, inv.organizationId), eq(memberships.userId, authCtx.user.id),
+      ));
+      if (member && member.status !== "active") {
+        return { error: "MEMBERSHIP_INACTIVE" as const, status: 403 as const };
       }
 
       await tx
@@ -839,6 +830,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       return c.json({ error: "FORBIDDEN", reason: grant.reason }, 403);
     }
 
+    if (!await isActiveWorkspaceScope(db, orgId, parsed.data)) {
+      return c.json({ error: "INVALID_WORKSPACE_SCOPE" }, 400);
+    }
+
     const now = new Date().toISOString();
     const roleId = generateId("role");
 
@@ -877,42 +872,74 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
-    const roleId = c.req.param("id");
-    const [target] = await db
-      .select()
-      .from(roleAssignments)
-      .where(eq(roleAssignments.id, roleId));
-
-    if (!target) return c.json({ error: "NOT_FOUND" }, 404);
-
-    const callerAssignments = await getUserRoleAssignments(
-      authCtx.user.id,
-      target.organizationId,
-    );
-    const access = evaluateRoleAccess({
-      assignments: callerAssignments,
-      organizationId: target.organizationId,
-      outletId: target.outletId ?? null,
-      serviceInstanceId: target.serviceInstanceId ?? null,
-      requireOrgWide: !target.outletId && !target.serviceInstanceId,
-      allowedRoles: ["owner", "admin"],
+    const result = await revokeWorkspaceRole(db, {
+      assignmentId: c.req.param("id"),
+      authorize: async (tx, target) => {
+        const assignments = await getUserRoleAssignments(authCtx.user.id, target.organizationId, tx);
+        const access = evaluateRoleAccess({
+          assignments,
+          organizationId: target.organizationId,
+          outletId: target.outletId,
+          serviceInstanceId: target.serviceInstanceId,
+          requireOrgWide: !target.outletId && !target.serviceInstanceId,
+          allowedRoles: ["owner", "admin"],
+        });
+        return !!access.matchedAssignment &&
+          canRevokeRole(access.matchedAssignment.role, target.role as TampilokaRole);
+      },
     });
-    if (
-      !access.allowed ||
-      !access.matchedAssignment ||
-      !canRevokeRole(access.matchedAssignment.role, target.role as TampilokaRole)
-    ) {
-      return c.json({ error: "FORBIDDEN" }, 403);
-    }
-
-    const revokedAt = new Date().toISOString();
-    await db
-      .update(roleAssignments)
-      .set({ revokedAt })
-      .where(eq(roleAssignments.id, roleId));
-
-    return c.json({ revoked: true, id: roleId, revokedAt });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ revoked: true, ...result });
   });
+
+  app.post("/v1/organizations/:orgId/feedback", bodyLimit({ maxSize: 370_000 }), async (c) => {
+    const authCtx = await requireAuthenticatedUser(c.req.raw);
+    if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
+    if (!/^Bearer\s+/i.test(c.req.header("authorization") ?? "") &&
+        !isTrustedWriteOrigin(c.req.raw, options.trustedOrigins ?? [])) {
+      return c.json({ error: "ORIGIN_FORBIDDEN" }, 403);
+    }
+    const input = WorkspaceFeedbackInputSchema.safeParse(await readInput(c.req.raw));
+    if (!input.success) return c.json({ error: "VALIDATION_ERROR" }, 400);
+    const orgId = c.req.param("orgId");
+    const [membership] = await db.select({ id: memberships.id }).from(memberships)
+      .innerJoin(organizations, eq(organizations.id, memberships.organizationId))
+      .innerJoin(roleAssignments, and(
+        eq(roleAssignments.organizationId, memberships.organizationId),
+        eq(roleAssignments.userId, memberships.userId),
+      ))
+      .where(and(
+        eq(memberships.organizationId, orgId), eq(memberships.userId, authCtx.user.id),
+        eq(memberships.status, "active"), eq(organizations.status, "active"), isNull(roleAssignments.revokedAt),
+      )).limit(1);
+    if (!membership) return c.json({ error: "FORBIDDEN" }, 403);
+    const id = generateId("feedback");
+    const { screenshot, device, appVersion, source, message } = input.data;
+    const now = new Date();
+    await db.transaction(async (tx) => {
+      await tx.insert(workspaceFeedback).values({
+        id, organizationId: orgId, submittedByUserId: authCtx.user.id, source, message,
+        appVersion, deviceJson: device ? JSON.stringify(device) : null, createdAt: now.toISOString(),
+      });
+      if (screenshot) {
+        await tx.insert(workspaceFeedbackScreenshots).values({
+          ...screenshot,
+          feedbackId: id,
+          expiresAt: new Date(now.getTime() + 30 * 24 * 3_600_000).toISOString(),
+        });
+      }
+    });
+    return c.json({ id }, 201);
+  });
+
+  app.route("/v1/admin", createInternalAdmin({
+    db,
+    authenticate: (request) => request.headers.has("authorization")
+      ? Promise.resolve(null)
+      : requireAuthenticatedUser(request),
+    trustedOrigins: options.trustedOrigins ?? [],
+    trustServiceUrl: (url) => isTrustedServiceUrl(url, options.trustedServiceOrigins),
+  }));
 
   // -------------------------------------------------------------------------
   // POST /v1/access/introspect (service-to-service access & revocation check)
@@ -1026,6 +1053,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       role: result.matchedAssignment?.role ?? null,
       permissions: result.matchedAssignment?.permissions ?? [],
       reason: result.reason,
+      ...(result.allowed
+        ? await getWorkspaceFeatures(db, parsed.data.organizationId, parsed.data.outletId)
+        : {}),
     });
   });
 

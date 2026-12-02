@@ -39,6 +39,10 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
     await db.update(oauthClient).set({ redirectUris: [NATIVE_REDIRECT_URI] })
       .where(eq(oauthClient.clientId, NATIVE_CLIENT_ID));
     expect((await request("/ready")).status).toBe(200);
+    await client.execute("DELETE FROM identity_migrations WHERE version = '0002_internal_admin'");
+    expect((await request("/ready")).status).toBe(503);
+    await bootstrapIdentitySchema(client);
+    expect((await request("/ready")).status).toBe(200);
 
     const preflight = (origin: string) => request("/api/auth/oauth2/token", {
       method: "OPTIONS",
@@ -120,12 +124,46 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
     expect([decodeJwt(tokens.access_token).aud].flat()).toContain(portal.issuer);
     const refresh = await tokenRequest({ grant_type: "refresh_token", refresh_token: tokens.refresh_token });
     expect(refresh.status).toBe(200);
+    const accessToken = (await refresh.json() as typeof tokens).access_token;
     const workspaces = await request("/v1/me/workspaces", { headers: {
       origin: nativeOrigin,
-      authorization: `Bearer ${(await refresh.json() as typeof tokens).access_token}`,
+      authorization: `Bearer ${accessToken}`,
     } });
     expect(workspaces.status).toBe(200);
     expect(workspaces.headers.get("access-control-allow-origin")).toBe(nativeOrigin);
+
+    const createdOrg = await request("/v1/organizations", {
+      method: "POST",
+      headers: { origin: webOrigin, cookie, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Native test organization", slug: "native-test-org" }),
+    });
+    expect(createdOrg.status).toBe(201);
+    const { id: orgId } = await createdOrg.json() as { id: string };
+    const feedbackPath = `/v1/organizations/${orgId}/feedback`;
+    const feedbackPreflight = await request(feedbackPath, {
+      method: "OPTIONS",
+      headers: {
+        origin: nativeOrigin,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "authorization,content-type",
+      },
+    });
+    expect(feedbackPreflight.status).toBe(204);
+    expect(feedbackPreflight.headers.get("access-control-allow-origin")).toBe(nativeOrigin);
+    expect(feedbackPreflight.headers.get("access-control-allow-credentials")).toBeNull();
+    const feedback = (headers: Record<string, string>) => request(feedbackPath, {
+      method: "POST",
+      headers: { origin: nativeOrigin, "content-type": "application/json", ...headers },
+      body: JSON.stringify({ source: "mobile", message: "Feedback from the first-party native client." }),
+    });
+    expect((await feedback({})).status).toBe(401);
+    expect((await feedback({ cookie, authorization: `Bearer ${accessToken}` })).status).toBe(401);
+    const receipt = await feedback({ authorization: `Bearer ${accessToken}` });
+    expect(receipt.status).toBe(201);
+    expect(receipt.headers.get("access-control-allow-origin")).toBe(nativeOrigin);
+    expect((await request(feedbackPath, {
+      headers: { origin: nativeOrigin, authorization: `Bearer ${accessToken}` },
+    })).status).toBe(403);
   } finally {
     client.close();
     rmSync(directory, { recursive: true, force: true });

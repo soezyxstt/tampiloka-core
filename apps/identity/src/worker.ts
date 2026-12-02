@@ -1,6 +1,7 @@
 import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
+import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig } from "./portal.js";
 
 export interface WorkerEnv {
@@ -20,6 +21,18 @@ export interface WorkerEnv {
 }
 
 export default {
+  async scheduled(_controller: unknown, env: WorkerEnv): Promise<void> {
+    if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) {
+      throw new Error("Identity screenshot cleanup requires the configured database");
+    }
+    const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
+    try {
+      await purgeExpiredFeedbackScreenshots(db);
+    } finally {
+      client.close();
+    }
+  },
+
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN || !env.BETTER_AUTH_SECRET) {
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
