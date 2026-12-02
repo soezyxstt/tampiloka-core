@@ -64,8 +64,10 @@ export default {
     const feedback = controller.cron === "15 * * * *";
     if (!feedback && !options.publisherKey) return;
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) throw new Error("IDENTITY_DATABASE_UNAVAILABLE");
-    const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
+    let connection: ReturnType<typeof createIdentityDb> | undefined;
     try {
+      connection = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
+      const { db } = connection;
       if (feedback) await purgeExpiredFeedbackScreenshots(db);
       else await sweepNativeDeliveries(db, options);
     } catch {
@@ -73,7 +75,7 @@ export default {
       console.error(message);
       throw new Error(message);
     } finally {
-      client.close();
+      connection?.client.close();
     }
   },
 };

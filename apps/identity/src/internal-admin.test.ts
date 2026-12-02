@@ -190,7 +190,7 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
     const retained = await expectJson<{ id: string }>(
       await request("POST", feedbackPath, owner.cookie, { ...submission, message: "Keep this recent attachment." }), 201,
     );
-    await worker.scheduled({}, {
+    await worker.scheduled({ cron: "15 * * * *" }, {
       DATABASE_URL: databaseUrl,
       DATABASE_AUTH_TOKEN: "local-test-only",
       BETTER_AUTH_SECRET: "test-signature-key",

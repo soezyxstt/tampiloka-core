@@ -3,6 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { exportPKCS8, generateKeyPair } from "jose";
+import { deliverNativeNotice } from "./native-providers.js";
+import worker from "./worker.js";
 import { eq } from "drizzle-orm";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb, type IdentityDb } from "./db/index.js";
@@ -26,6 +29,38 @@ describe("native order delivery scope", () => {
       expect(logs.mock.calls).toEqual([["NATIVE_DELIVERY_UNAVAILABLE"]]);
     } finally {
       logs.mockRestore();
+    }
+  });
+
+  it("keeps provider failures retryable and scheduled database diagnostics generic", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tampiloka-failed-notices-"));
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { privateKey } = await generateKeyPair("ES256", { extractable: true });
+      const token = "d2".repeat(32);
+      const status = await deliverNativeNotice({
+        apns: { privateKey: await exportPKCS8(privateKey), teamId: "local-team",
+          keyId: "local-kid", topic: "local.test", sandbox: true },
+        apnsTransport: async (_host, deviceToken, headers) => {
+          expect(deviceToken).toBe(token);
+          throw new Error(`private transport debug: ${deviceToken} ${headers.authorization}`);
+        },
+      }, "apns", token, { eventId: "fixture-order", title: "Tampiloka", body: "Pesanan baru" });
+      expect(status).toBe("retry");
+      expect(logs).not.toHaveBeenCalled();
+
+      await expect(worker.scheduled({ cron: "* * * * *" }, {
+        DATABASE_URL: `file:${join(directory, "no-schema.db")}`,
+        DATABASE_AUTH_TOKEN: "fixture-database-bearer",
+        BETTER_AUTH_SECRET: "local-fixture-identity",
+        BETTER_AUTH_URL: "https://identity.test",
+        PORTAL_REDIRECT_URI: "https://portal.test/auth/callback",
+        NATIVE_PUSH_PUBLISHER_KEY: "local-fixture-publisher",
+      })).rejects.toThrow(/^NATIVE_DELIVERY_SWEEP_FAILED$/);
+      expect(logs.mock.calls).toEqual([["NATIVE_DELIVERY_SWEEP_FAILED"]]);
+    } finally {
+      logs.mockRestore();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 
