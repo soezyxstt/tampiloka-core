@@ -30,8 +30,19 @@ import {
 import { createNativeDeliveryRoutes } from "./native-delivery.js";
 import type { NativeDeliveryOptions } from "./native-providers.js";
 import type { IdentityAuth } from "./auth.js";
+import {
+  ClientLandingInput,
+  ClientLandingProjectId,
+  ClientLandingServiceType,
+  ClientLandingOutletSlug,
+  isClientLandingOrigin,
+  LandingRegistrationError,
+  matchesProvisioningKey,
+  registerClientLanding,
+} from "./client-landings.js";
 import type { IdentityDb } from "./db/index.js";
 import { createInternalAdmin } from "./internal-admin.js";
+import { serviceHostname, serviceHostnameIsClaimed } from "./service-hosts.js";
 import { isTrustedWriteOrigin, readInput } from "./request.js";
 import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
 import { getWorkspaceFeatures } from "./workspace-features.js";
@@ -63,6 +74,8 @@ export interface CreateIdentityAppOptions {
    * that would receive Bearer tokens from native/web clients.
    */
   trustedServiceOrigins?: string[];
+  clientLandingDomainSuffixes?: string[];
+  clientLandingProvisioningKey?: string;
   introspectionApiKey?: string;
   nativeDelivery?: NativeDeliveryOptions;
   /** Require verified email before accepting invitations (defaults to true). */
@@ -629,7 +642,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       );
     }
 
-    if (!isTrustedServiceUrl(parsed.data.baseUrl, options.trustedServiceOrigins)) {
+    const hostname = serviceHostname(parsed.data.baseUrl);
+    if (!hostname || !isTrustedServiceUrl(parsed.data.baseUrl, options.trustedServiceOrigins)) {
       return c.json(
         {
           error: "UNTRUSTED_SERVICE_ORIGIN",
@@ -642,16 +656,21 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const serviceId = generateId("svc");
-    await db.insert(serviceInstances).values({
-      id: serviceId,
-      organizationId: orgId,
-      serviceType: parsed.data.serviceType,
-      label: parsed.data.label,
-      baseUrl: parsed.data.baseUrl,
-      status: "active",
-      metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
-      createdAt: now,
+    const registered = await db.transaction(async (tx) => {
+      if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) return false;
+      await tx.insert(serviceInstances).values({
+        id: serviceId,
+        organizationId: orgId,
+        serviceType: parsed.data.serviceType,
+        label: parsed.data.label,
+        baseUrl: parsed.data.baseUrl,
+        status: "active",
+        metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
+        createdAt: now,
+      });
+      return true;
     });
+    if (!registered) return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
 
     return c.json(
       {
@@ -665,6 +684,60 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       },
       201,
     );
+  });
+
+  const clientLandingRoute = "/v1/organizations/:orgId/client-landings/:projectId";
+  app.put(clientLandingRoute, bodyLimit({ maxSize: 32_768 }));
+  app.on(["GET", "PUT"], clientLandingRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (!options.portal || !options.clientLandingDomainSuffixes?.length ||
+        !options.clientLandingProvisioningKey || options.clientLandingProvisioningKey.length < 32) {
+      return c.json({ error: "CLIENT_LANDING_PROVISIONING_DISABLED" }, 503);
+    }
+    if (!/^Bearer\s+\S+$/i.test(c.req.header("authorization") ?? "") ||
+        !await matchesProvisioningKey(
+          options.clientLandingProvisioningKey, c.req.header("x-tampiloka-landing-key") ?? "",
+        )) {
+      return c.json({ error: "UNAUTHORIZED" }, 401);
+    }
+    const actor = await requireAuthenticatedUser(c.req.raw);
+    if (!actor) return c.json({ error: "UNAUTHORIZED" }, 401);
+    if (!actor.user.emailVerified) return c.json({ error: "FORBIDDEN" }, 403);
+
+    const projectId = ClientLandingProjectId.safeParse(c.req.param("projectId"));
+    const input = c.req.method === "PUT"
+      ? ClientLandingInput.safeParse(await c.req.json().catch(() => null))
+      : undefined;
+    if (!projectId.success || input?.success === false) {
+      return c.json({ error: "VALIDATION_ERROR" }, 400);
+    }
+    const origin = input?.data.origin ?? c.req.query("origin") ?? "";
+    const serviceType = ClientLandingServiceType.safeParse(input?.data.serviceType ?? c.req.query("serviceType") ?? "landing");
+    const primaryOutletSlug = ClientLandingOutletSlug.optional().safeParse(input?.data.primaryOutletSlug ?? c.req.query("primaryOutletSlug"));
+    if (!serviceType.success || !primaryOutletSlug.success || (serviceType.data === "cafe" && !primaryOutletSlug.data)) {
+      return c.json({ error: "VALIDATION_ERROR" }, 400);
+    }
+    if (!isClientLandingOrigin(origin, options.clientLandingDomainSuffixes)) {
+      return c.json({ error: "UNTRUSTED_CLIENT_LANDING_ORIGIN" }, 400);
+    }
+
+    try {
+      return c.json(await registerClientLanding({
+        db,
+        actorId: actor.user.id,
+        orgId: c.req.param("orgId"),
+        projectId: projectId.data,
+        origin,
+        serviceType: serviceType.data,
+        primaryOutletSlug: primaryOutletSlug.data,
+        input: input?.data,
+      }));
+    } catch (error) {
+      if (error instanceof LandingRegistrationError) {
+        return c.json({ error: error.message }, error.status);
+      }
+      return c.json({ error: "CLIENT_LANDING_STATE_UNAVAILABLE" }, 503);
+    }
   });
 
   // -------------------------------------------------------------------------

@@ -33,4 +33,4 @@ CREATE TABLE IF NOT EXISTS native_push_deliveries (
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS native_push_deliveries_pending_idx ON native_push_deliveries (done_at, available_at);
 --> statement-breakpoint
-INSERT OR IGNORE INTO identity_migrations (version) VALUES ('0003_native_delivery');
+INSERT OR IGNORE INTO identity_migrations (version) VALUES ('0004_native_delivery');

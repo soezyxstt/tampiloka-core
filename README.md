@@ -55,7 +55,7 @@ pengiriman. Desktop membaca antrean dengan token pengguna. Payload hanya
 memberi tahu bahwa ada pesanan baru. Payload tidak berisi nama pelanggan,
 detail pesanan, atau ID outlet.
 
-Terapkan migrasi `0003_native_delivery.sql` melalui provisioning sebelum
+Terapkan migrasi `0004_native_delivery.sql` melalui provisioning sebelum
 mengaktifkan fitur pada environment yang sesuai. Untuk publisher, simpan kunci
 induk `NATIVE_PUSH_PUBLISHER_KEY` hanya di Core. Credential masing-masing
 backend Cafe adalah HMAC-SHA256 base64url dari string
@@ -112,3 +112,31 @@ untuk access token seluler atau desktop.
 
 Introspection untuk akses aktif juga menyediakan geofence dan add-on efektif.
 Produk tetap menentukan cara menggunakan informasi tersebut.
+
+## Registrasi landing klien di staging
+
+Deploy Identity menerapkan migrasi `0003_client_landings.sql` bersama migrasi portal.
+Aktifkan registrasi dengan menetapkan `CLIENT_LANDING_DOMAIN_SUFFIXES` (daftar
+suffix staging yang dikelola operator, dipisahkan koma) dan secret
+`CLIENT_LANDING_PROVISIONING_KEY` (minimal 32 karakter acak). Gunakan lingkungan
+Infisical Tampiloka staging dan simpan kunci hanya di runtime. Atur kedua nilai
+pada target staging yang sama dengan CLI.
+
+`GET /v1/organizations/{orgId}/client-landings/{projectId}?origin={origin}`
+memeriksa target. Untuk backend POS, tambahkan `serviceType=cafe` dan
+`primaryOutletSlug` pada query. `PUT` pada path yang sama menerima
+`origin`, `label`, `serviceType` (`landing` atau `cafe`), dan `outlets`.
+Cafe juga membutuhkan `primaryOutletSlug` dan `expectedOutletId` dari hasil
+preflight. Keduanya memerlukan
+access token Identity dengan scope `tampiloka:workspaces` milik owner/admin
+organisasi yang aktif dengan email terverifikasi dan header `x-tampiloka-landing-key`. ID proyek berbentuk
+UUID. Origin HTTPS wajib berupa subdomain dari salah satu suffix staging, tanpa
+port atau path. Registrasi proyek yang ada mempertahankan organisasi dan origin
+awal. Pengulangan dengan data yang sama mempertahankan ID layanan, outlet, dan
+klien OAuth. Outlet yang sudah ada digunakan kembali bila slug, nama dan zona
+waktunya sama. Konflik membatalkan seluruh transaksi.
+
+Registrasi menambahkan hostname persis pada `service_domains` dan mendaftarkan
+callback tepat di `/auth/callback`. Klien landing memakai authorization code
+dengan PKCE dan scope `openid profile` untuk UserInfo. Tidak ada perluasan
+CORS Identity atau pemberian scope admin kepada klien tersebut.

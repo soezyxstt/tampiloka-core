@@ -15,6 +15,8 @@ export interface WorkerEnv extends NativeProviderEnv {
   BETTER_AUTH_URL: string;
   PORTAL_REDIRECT_URI: string;
   TRUSTED_ORIGINS?: string;
+  CLIENT_LANDING_DOMAIN_SUFFIXES?: string;
+  CLIENT_LANDING_PROVISIONING_KEY?: string;
   LOGIN_PAGE_URL?: string;
   CONSENT_PAGE_URL?: string;
   GOOGLE_CLIENT_ID?: string;
@@ -53,6 +55,8 @@ export default {
       portal,
       workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
+      clientLandingDomainSuffixes: env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),
+      clientLandingProvisioningKey: env.CLIENT_LANDING_PROVISIONING_KEY,
       introspectionApiKey: env.INTROSPECTION_API_KEY,
       nativeDelivery: nativeDeliveryOptions(env),
     });
