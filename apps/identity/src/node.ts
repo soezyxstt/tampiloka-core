@@ -63,6 +63,8 @@ const app = createIdentityApp({
   issuer,
   portal,
   trustedOrigins,
+  clientLandingDomainSuffixes: process.env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),
+  clientLandingProvisioningKey: process.env.CLIENT_LANDING_PROVISIONING_KEY,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,
 });
 

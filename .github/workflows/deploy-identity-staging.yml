@@ -63,6 +63,8 @@ jobs:
           DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
           BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
           INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          CLIENT_LANDING_DOMAIN_SUFFIXES: ${{ vars.CLIENT_LANDING_DOMAIN_SUFFIXES }}
+          CLIENT_LANDING_PROVISIONING_KEY: ${{ secrets.CLIENT_LANDING_PROVISIONING_KEY }}
           GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: |
@@ -71,7 +73,13 @@ jobs:
           trap 'rm -f -- "$WRANGLER_OUTPUT_FILE_PATH"' EXIT
           node --input-type=module <<'NODE' | pnpm --filter @tampiloka/identity run deploy --env staging --secrets-file /dev/stdin
           const required = ["DATABASE_URL", "DATABASE_AUTH_TOKEN", "BETTER_AUTH_SECRET", "INTROSPECTION_API_KEY"];
-          const optional = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
+          const optional = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "CLIENT_LANDING_DOMAIN_SUFFIXES", "CLIENT_LANDING_PROVISIONING_KEY"];
+          if (Boolean(process.env.CLIENT_LANDING_DOMAIN_SUFFIXES) !== Boolean(process.env.CLIENT_LANDING_PROVISIONING_KEY)) {
+            throw new Error("Configure both staging landing settings together");
+          }
+          if (process.env.CLIENT_LANDING_PROVISIONING_KEY && process.env.CLIENT_LANDING_PROVISIONING_KEY.length < 32) {
+            throw new Error("Staging landing provisioning key must have at least 32 characters");
+          }
           const keys = [...required, ...optional.filter((key) => process.env[key])];
           process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
           NODE

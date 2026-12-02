@@ -7,6 +7,7 @@ export const ServiceTypeSchema = z.enum([
   "booking",
   "school",
   "temura",
+  "landing",
 ]);
 export type ServiceType = z.infer<typeof ServiceTypeSchema>;
 
@@ -106,7 +107,7 @@ export const CreateOutletInputSchema = z.object({
 });
 
 export const CreateServiceInstanceInputSchema = z.object({
-  serviceType: ServiceTypeSchema,
+  serviceType: ServiceTypeSchema.exclude(["landing"]),
   label: z.string().min(2).max(100),
   baseUrl: z.string().url(),
   metadata: z.record(z.unknown()).optional(),
