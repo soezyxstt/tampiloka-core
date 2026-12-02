@@ -199,6 +199,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     // 1. Check Bearer JWT first if present
     const authHeader = req.headers.get("authorization");
     if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      const issuer = options.portal?.issuer ?? options.issuer;
+      if (!issuer) return null;
       const token = authHeader.replace(/^Bearer\s+/i, "").trim();
       try {
         const jwksUrl = new URL("/api/auth/jwks", req.url);
@@ -208,13 +210,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         if (!jwksRes.ok) return null;
         const jwks = (await jwksRes.json()) as JSONWebKeySet;
         const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
-          issuer: options.portal?.issuer ?? options.issuer,
-          audience: options.portal?.issuer,
-          typ: options.portal ? "at+jwt" : undefined,
+          issuer,
+          audience: issuer,
+          typ: "at+jwt",
         });
         if (
-          options.portal &&
-          (typeof payload.scope !== "string" || !payload.scope.split(" ").includes(WORKSPACE_SCOPE))
+          typeof payload.scope !== "string" || !payload.scope.split(" ").includes(WORKSPACE_SCOPE)
         ) return null;
         if (typeof payload.sub !== "string" || !payload.sub) return null;
 
@@ -256,21 +257,23 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     userId: string,
     organizationId?: string,
   ): Promise<RoleAssignment[]> {
-    const rows = organizationId
-      ? await db
-          .select()
-          .from(roleAssignments)
-          .where(
-            and(
-              eq(roleAssignments.userId, userId),
-              eq(roleAssignments.organizationId, organizationId),
-            ),
-          )
-      : await db
-          .select()
-          .from(roleAssignments)
-          .where(eq(roleAssignments.userId, userId));
-    return rows.map(mapRoleRow);
+    const rows = await db
+      .select({ assignment: roleAssignments })
+      .from(roleAssignments)
+      .innerJoin(memberships, and(
+        eq(memberships.organizationId, roleAssignments.organizationId),
+        eq(memberships.userId, roleAssignments.userId),
+        eq(memberships.status, "active"),
+      ))
+      .innerJoin(organizations, and(
+        eq(organizations.id, roleAssignments.organizationId),
+        eq(organizations.status, "active"),
+      ))
+      .where(and(
+        eq(roleAssignments.userId, userId),
+        organizationId === undefined ? undefined : eq(roleAssignments.organizationId, organizationId),
+      ));
+    return rows.map(({ assignment }) => mapRoleRow(assignment));
   }
 
   // -------------------------------------------------------------------------

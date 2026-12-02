@@ -3,12 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { decodeJwt } from "jose";
 import { createIdentityApp } from "./app.js";
 import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { provisionPortal } from "./db/provision.js";
+import { oauthClientResource, oauthResource } from "./db/schema.js";
 import { getPortalConfig, PORTAL_CLIENT_ID, PORTAL_SCOPES } from "./portal.js";
 
 it("provisions a fresh database and completes first-party PKCE with real OIDC tokens", async () => {
@@ -41,6 +43,14 @@ it("provisions a fresh database and completes first-party PKCE with real OIDC to
     await provisionPortal(db, portal);
     await expect(provisionPortal(db, getPortalConfig(portal.issuer, "https://other.test/auth/callback")))
       .rejects.toThrow("Existing portal registration differs");
+    expect((await request("/ready")).status).toBe(200);
+
+    const unexpectedResource = "https://unexpected-resource.test";
+    await db.insert(oauthResource).values({ id: "test-extra-resource", identifier: unexpectedResource, name: "Unexpected resource" });
+    await db.insert(oauthClientResource).values({ id: "test-extra-grant", clientId: PORTAL_CLIENT_ID, resourceId: unexpectedResource });
+    expect((await request("/ready")).status).toBe(503);
+    await expect(provisionPortal(db, portal)).rejects.toThrow("Existing portal registration differs");
+    await db.delete(oauthClientResource).where(eq(oauthClientResource.id, "test-extra-grant"));
     expect((await request("/ready")).status).toBe(200);
 
     const discovery = await request("/.well-known/openid-configuration");
@@ -107,6 +117,12 @@ it("provisions a fresh database and completes first-party PKCE with real OIDC to
     });
     expect((await workspaces(token.access_token)).status).toBe(200);
     expect((await workspaces(token.id_token)).status).toBe(401);
+    const appWithoutPortal = createIdentityApp({ db, auth, issuer: portal.issuer });
+    const withoutPortal = (bearer: string) => appWithoutPortal.request(`${portal.issuer}/v1/me/workspaces`, {
+      headers: { authorization: `Bearer ${bearer}` },
+    });
+    expect((await withoutPortal(token.access_token)).status).toBe(200);
+    expect((await withoutPortal(token.id_token)).status).toBe(401);
 
     const refresh = await tokenRequest({ grant_type: "refresh_token", refresh_token: token.refresh_token });
     expect(refresh.status).toBe(200);

@@ -10,6 +10,7 @@ import { getPortalConfig } from "./portal.js";
 const port = Number(process.env.PORT ?? 8788);
 const databaseUrl = process.env.DATABASE_URL ?? "file:.data/identity.db";
 const baseURL = process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`;
+const issuer = new URL(baseURL).origin;
 const portal = process.env.PORTAL_REDIRECT_URI
   ? getPortalConfig(baseURL, process.env.PORTAL_REDIRECT_URI)
   : undefined;
@@ -43,7 +44,7 @@ const auth = createIdentityAuth({
   db,
   secret,
   baseURL,
-  issuer: portal?.issuer,
+  issuer,
   trustedOrigins,
   loginPage: process.env.LOGIN_PAGE_URL,
   consentPage: process.env.CONSENT_PAGE_URL,
@@ -59,6 +60,7 @@ const auth = createIdentityAuth({
 const app = createIdentityApp({
   db,
   auth,
+  issuer,
   portal,
   trustedOrigins,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,

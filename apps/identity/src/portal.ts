@@ -56,6 +56,7 @@ export async function isPortalReady(
         AND resource.identifier = ${portal.issuer}
         AND resource.disabled = 0
         AND resource.allowed_scopes = ${JSON.stringify(PORTAL_SCOPES)}
+        AND (SELECT count(*) FROM oauth_client_resource WHERE client_id = client.client_id) = 1
     ) AS ready
   `);
   return result?.ready === 1;

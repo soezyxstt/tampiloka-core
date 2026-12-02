@@ -8,6 +8,7 @@ import { createIdentityAuth } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import {
+  memberships,
   organizations as orgTable,
   user as userTable,
 } from "./db/schema.js";
@@ -70,7 +71,7 @@ async function signUp(
 }
 
 describe("tampiloka-identity real E2E & security enforcement", () => {
-  it("enforces trusted service origins, verified-email atomic invites, Bearer JWT auth, outlet filtering, non-escalation, and instant revocation", async () => {
+  it("enforces trusted service origins, verified-email invites, outlet filtering, non-escalation, and instant revocation", async () => {
     const { app, db, cleanup } = await createTestHarness();
     try {
       // 1. Health & JWKS
@@ -236,7 +237,7 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
       );
       expect(replayRes.status).toBe(404);
 
-      // 6. Budi fetches a REAL signed JWT from Better Auth and calls /v1/me/workspaces via Bearer token ONLY (no cookie!)
+      // 6. A session JWT is insufficient for Bearer access even without a portal callback.
       const jwtRes = await app.request(
         "http://identity.test/api/auth/token",
         { headers: { cookie: budi.cookie } },
@@ -249,16 +250,22 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
         "http://identity.test/v1/me/workspaces?returnTo=https://gulapadi.tampiloka.site/kasir",
         { headers: { authorization: `Bearer ${budiJwt}` } },
       );
-      expect(bearerWsRes.status).toBe(200);
-      const bearerWs = (await bearerWsRes.json()) as {
+      expect(bearerWsRes.status).toBe(401);
+
+      const workspacesResponse = await app.request(
+        "http://identity.test/v1/me/workspaces?returnTo=https://gulapadi.tampiloka.site/kasir",
+        { headers: { cookie: budi.cookie } },
+      );
+      expect(workspacesResponse.status).toBe(200);
+      const workspaceData = (await workspacesResponse.json()) as {
         workspaces: Array<{ outlets: Array<{ id: string }> }>;
         recommendedDestination: { action: string; url?: string };
       };
       // Outlet filtering: Budi ONLY sees Garut, NEVER Bandung!
-      expect(bearerWs.workspaces[0]!.outlets.map((o) => o.id)).toEqual([
+      expect(workspaceData.workspaces[0]!.outlets.map((o) => o.id)).toEqual([
         garut.id,
       ]);
-      expect(bearerWs.recommendedDestination.action).toBe("redirect_return_to");
+      expect(workspaceData.recommendedDestination.action).toBe("redirect_return_to");
 
       // 7. Introspect: allowed for Garut + Cafe service, denied for Bandung or wrong service
       const allowGarut = await app.request(
@@ -419,6 +426,46 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
         active: false,
         reason: "organization_inactive",
       });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("excludes suspended membership and organization roles while keeping active tenant access", async () => {
+    const { app, db, cleanup } = await createTestHarness();
+    try {
+      const owner = await signUp(app, "Tenant Owner", "owner@tenants.test", "sample-password-1234");
+      const session = { cookie: owner.cookie };
+      const post = (path: string, body: object) => app.request(`http://identity.test${path}`, {
+        method: "POST",
+        headers: { ...session, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const createOrganization = async (slug: string) => {
+        const response = await post("/v1/organizations", { name: slug, slug });
+        expect(response.status).toBe(201);
+        return (await response.json() as { id: string }).id;
+      };
+      const suspended = await createOrganization("suspended-membership");
+      const active = await createOrganization("active-membership");
+      await db.update(memberships).set({ status: "suspended" })
+        .where(eq(memberships.organizationId, suspended));
+
+      const outletsRoute = (org: string) => `/v1/organizations/${org}/outlets`;
+      const outlet = { name: "Main Outlet", slug: "main", timezone: "Asia/Jakarta" };
+      const workspaces = async () => {
+        const response = await app.request("http://identity.test/v1/me/workspaces", { headers: session });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { workspaces: { organization: { id: string } }[] };
+        return body.workspaces.map(({ organization }) => organization.id);
+      };
+      expect(await workspaces()).toEqual([active]);
+      expect((await post(outletsRoute(suspended), outlet)).status).toBe(403);
+      expect((await post(outletsRoute(active), outlet)).status).toBe(201);
+
+      await db.update(orgTable).set({ status: "suspended" }).where(eq(orgTable.id, active));
+      expect(await workspaces()).toEqual([]);
+      expect((await post(outletsRoute(active), { ...outlet, slug: "another" })).status).toBe(403);
     } finally {
       cleanup();
     }
