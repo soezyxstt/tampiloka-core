@@ -5,6 +5,7 @@ import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
@@ -31,6 +32,12 @@ const { client, db } = createIdentityDb({
 });
 
 await bootstrapIdentitySchema(client);
+
+setInterval(() => {
+  void purgeExpiredFeedbackScreenshots(db).catch(() => {
+    console.error("Identity screenshot cleanup failed");
+  });
+}, 3_600_000).unref();
 
 const trustedOrigins = (
   process.env.TRUSTED_ORIGINS ??

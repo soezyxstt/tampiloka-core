@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, ne } from "drizzle-orm";
+import { and, asc, eq, gt, isNull } from "drizzle-orm";
 import { CreateInvitationInputSchema, CreateRoleAssignmentInputSchema } from "@tampiloka/contracts";
 import type { IdentityDb } from "./db/index.js";
 import { invitations, memberships, roleAssignments, user } from "./db/schema.js";
@@ -6,6 +6,7 @@ import type { AdminGuard, AdminRoutes } from "./internal-admin.js";
 import { readInput } from "./request.js";
 import { findOrganization, generateIdentityId, isActiveWorkspaceScope } from "./workspace-directory.js";
 import { issueWorkspaceInvitation } from "./workspace-invitations.js";
+import { revokeWorkspaceRole } from "./workspace-role-revocation.js";
 
 export function registerAdminStaff(app: AdminRoutes, db: IdentityDb, requireGrant: AdminGuard) {
   const staff = requireGrant("staff");
@@ -84,29 +85,11 @@ export function registerAdminStaff(app: AdminRoutes, db: IdentityDb, requireGran
   });
 
   app.delete("/organizations/:orgId/role-assignments/:assignmentId", staff, async (c) => {
-    const orgId = c.req.param("orgId");
-    const assignmentId = c.req.param("assignmentId");
-    const result = await db.transaction(async (tx) => {
-      const [target] = await tx.select().from(roleAssignments).where(and(
-        eq(roleAssignments.organizationId, orgId), eq(roleAssignments.id, assignmentId), isNull(roleAssignments.revokedAt),
-      ));
-      if (!target) return "NOT_FOUND";
-      if (target.role === "owner" && !target.outletId && !target.serviceInstanceId) {
-        const [remainingOwner] = await tx.select({ id: roleAssignments.id }).from(roleAssignments)
-          .innerJoin(memberships, and(
-            eq(memberships.organizationId, roleAssignments.organizationId), eq(memberships.userId, roleAssignments.userId),
-          )).where(and(
-            eq(roleAssignments.organizationId, orgId), eq(roleAssignments.role, "owner"), ne(roleAssignments.id, assignmentId),
-            eq(memberships.status, "active"), isNull(roleAssignments.outletId),
-            isNull(roleAssignments.serviceInstanceId), isNull(roleAssignments.revokedAt),
-          )).limit(1);
-        if (!remainingOwner) return "LAST_OWNER";
-      }
-      await tx.update(roleAssignments).set({ revokedAt: new Date().toISOString() }).where(eq(roleAssignments.id, assignmentId));
-      return "REVOKED";
+    const result = await revokeWorkspaceRole(db, {
+      organizationId: c.req.param("orgId"),
+      assignmentId: c.req.param("assignmentId"),
     });
-    if (result === "NOT_FOUND") return c.json({ error: result }, 404);
-    if (result === "LAST_OWNER") return c.json({ error: result }, 409);
+    if ("error" in result) return c.json({ error: result.error }, result.status);
     return c.json({ revoked: true });
   });
 }

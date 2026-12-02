@@ -72,9 +72,9 @@ token Identity milik anggota aktif. Kirim `source` (`web`, `mobile`, atau
 `appVersion`, `device` berisi `os`, `osVersion`, dan `model`, serta
 `screenshot` berisi `mimeType` dan `dataBase64`. Lampiran PNG atau JPEG
 dibatasi 256 KiB dan unduhannya hanya tersedia untuk petugas masukan selama
-30 hari. Identity membersihkan lampiran kedaluwarsa saat menerima atau
-memuat masukan. Gunakan `submitWorkspaceFeedback` dari SDK untuk access token
-seluler atau desktop.
+30 hari. Identity membersihkan lampiran kedaluwarsa setiap jam, termasuk
+ketika tidak ada permintaan. Gunakan `submitWorkspaceFeedback` dari SDK
+untuk access token seluler atau desktop.
 
 Introspection untuk akses aktif juga menyediakan geofence dan add-on efektif.
 Produk tetap menentukan cara menggunakan informasi tersebut.
