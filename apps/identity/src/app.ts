@@ -27,7 +27,7 @@ import {
 } from "@tampiloka/contracts";
 import type { IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
-import { isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
+import { isNativeOrigin, isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
 import {
   invitations,
   memberships,
@@ -58,6 +58,10 @@ export interface CreateIdentityAppOptions {
 
 function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+function isNativeTokenRoute(path: string): boolean {
+  return path === "/api/auth/oauth2/token" || path === "/api/auth/oauth2/revoke";
 }
 
 function safeParseJson<T>(raw: string, fallback: T): T {
@@ -128,9 +132,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     options.requireVerifiedEmailForInvites ?? true;
   const app = new Hono();
 
-  app.use(
-    "*",
-    cors({
+  const nativeCors = cors({
+    origin: (origin) => isNativeOrigin(origin) ? origin : "",
+    allowHeaders: ["Content-Type", "Authorization"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+  });
+  const webCors = cors({
       origin: (origin) => {
         if (!origin) return origin;
         if (!options.trustedOrigins) {
@@ -145,8 +152,21 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         "x-tampiloka-introspect-key",
       ],
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    }),
-  );
+  });
+  app.use("*", async (c, next) => {
+    if (!isNativeOrigin(c.req.header("Origin"))) return webCors(c, next);
+    const method = c.req.method === "OPTIONS" ? c.req.header("Access-Control-Request-Method") : c.req.method;
+    const permitted = (isNativeTokenRoute(c.req.path) && method === "POST") ||
+      (c.req.path === "/v1/me/workspaces" && method === "GET");
+    if (!permitted) return c.json({ error: "FORBIDDEN" }, 403);
+    return nativeCors(c, async () => {
+      if (c.req.header("Cookie")) {
+        c.res = c.json({ error: "UNAUTHORIZED" }, 401);
+        return;
+      }
+      await next();
+    });
+  });
 
   app.get("/health", (c) =>
     c.json({ ok: true, service: "tampiloka-identity" }),
@@ -182,7 +202,14 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   });
 
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)
-  app.all("/api/auth/*", (c) => auth.handler(c.req.raw));
+  app.all("/api/auth/*", (c) => {
+    if (!isNativeOrigin(c.req.header("Origin"))) return auth.handler(c.req.raw);
+    // Native token/revoke requests use public-client PKCE credentials. The
+    // exact Origin and absence of cookies were checked before this handler.
+    const headers = new Headers(c.req.raw.headers);
+    headers.delete("Origin");
+    return auth.handler(new Request(c.req.raw, { headers }));
+  });
 
   /**
    * Authenticates caller via EITHER:
@@ -241,6 +268,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       }
     }
 
+    if (isNativeOrigin(req.headers.get("origin"))) return null;
     // 2. Fallback to Better Auth cookie session
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session?.user) return null;

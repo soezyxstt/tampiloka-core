@@ -30,6 +30,8 @@ Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan SQL di `ap
 
 Kedua client publik memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
 
+WebView mengirim permintaan tanpa cookie ke endpoint token dan revocation OAuth, serta memakai access token Bearer untuk `/v1/me/workspaces`. Halaman login dan sesi berbasis cookie hanya menggunakan origin web tepercaya.
+
 `pnpm --filter @tampiloka/identity test --testNamePattern native` menjalankan alur otorisasi, callback, pertukaran kode, refresh, CORS, dan akses workspace dengan Better Auth serta database SQLite lokal. Pembukaan aplikasi dari browser sistem dan origin WebView pada perangkat perlu diuji dengan aplikasi yang terpasang.
 
 Untuk menjalankan PKCE dengan database SQLite dan portal lokal, gunakan host loopback yang sama untuk Identity, halaman masuk dan portal.

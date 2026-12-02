@@ -5,7 +5,7 @@ import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
-import { getPortalConfig, NATIVE_WEBVIEW_ORIGINS } from "./portal.js";
+import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
 const databaseUrl = process.env.DATABASE_URL ?? "file:.data/identity.db";
@@ -32,14 +32,13 @@ const { client, db } = createIdentityDb({
 
 await bootstrapIdentitySchema(client);
 
-const configuredOrigins = (
+const trustedOrigins = (
   process.env.TRUSTED_ORIGINS ??
   "http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:5175,http://localhost:3000,http://localhost:5173,http://localhost:5175"
 )
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
-const trustedOrigins = [...new Set([...configuredOrigins, ...NATIVE_WEBVIEW_ORIGINS])];
 
 const auth = createIdentityAuth({
   db,

@@ -10,6 +10,10 @@ export const NATIVE_WEBVIEW_ORIGINS = [
   "http://tauri.localhost",
   "tauri://localhost",
 ] as const;
+
+export function isNativeOrigin(origin: string | null | undefined): boolean {
+  return !!origin && NATIVE_WEBVIEW_ORIGINS.some((allowed) => allowed === origin);
+}
 export const WORKSPACE_SCOPE = "tampiloka:workspaces";
 export const PORTAL_SCOPES = [
   "openid",

@@ -20,7 +20,7 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
     const portal = getPortalConfig("https://identity.test", "https://app.test/auth/callback");
     const loginPage = "https://studio.test/auth/sign-in";
     const webOrigin = new URL(loginPage).origin;
-    const trustedOrigins = [webOrigin, ...NATIVE_WEBVIEW_ORIGINS];
+    const trustedOrigins = [webOrigin];
     const auth = createIdentityAuth({ db, baseURL: portal.issuer, issuer: portal.issuer, loginPage, trustedOrigins,
       secret: "local-native-test-only-secret-at-least-32-bytes" });
     const app = createIdentityApp({ db, auth, portal, trustedOrigins });
@@ -48,6 +48,7 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
       const response = await preflight(origin);
       expect(response.status).toBe(204);
       expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(response.headers.get("access-control-allow-credentials")).toBeNull();
     }
     expect((await preflight("https://unlisted.test")).headers.get("access-control-allow-origin")).toBeFalsy();
     expect((await preflight("null")).headers.get("access-control-allow-origin")).toBeFalsy();
@@ -59,6 +60,14 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
       body: JSON.stringify({ name: "Native User", ...credentials }),
     });
     expect(signUp.status).toBe(200);
+    const cookie = signUp.headers.get("set-cookie")!.split(";")[0]!;
+    expect((await request("/v1/me/workspaces", { headers: { cookie } })).status).toBe(200);
+    for (const origin of NATIVE_WEBVIEW_ORIGINS) {
+      expect((await request("/v1/me/workspaces", { headers: { origin, cookie } })).status).toBe(401);
+      const session = await request("/api/auth/get-session", { headers: { origin, cookie } });
+      expect(session.status).toBe(403);
+      expect(session.headers.get("access-control-allow-origin")).toBeNull();
+    }
 
     const verifier = "sample-native-code-verifier-for-scripted-PKCE";
     const state = "native-state";
@@ -98,7 +107,7 @@ it("authenticates the first-party native PKCE client and accepts only exact WebV
     const nativeOrigin = "capacitor://localhost";
     const tokenRequest = (params: Record<string, string>) => request("/api/auth/oauth2/token", {
       method: "POST",
-      headers: { origin: nativeOrigin },
+      headers: { origin: nativeOrigin, "sec-fetch-site": "cross-site", "sec-fetch-mode": "cors" },
       body: new URLSearchParams({ client_id: NATIVE_CLIENT_ID, resource: portal.issuer, ...params }),
     });
     const exchange = await tokenRequest({
