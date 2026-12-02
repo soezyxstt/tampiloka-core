@@ -114,6 +114,10 @@ export function createNativeDeliveryRoutes(
   db: IdentityDb, options: NativeDeliveryOptions, authenticate: (request: Request) => Promise<string | null>,
 ) {
   const routes = new Hono();
+  routes.onError((_error, context) => {
+    console.error("NATIVE_DELIVERY_UNAVAILABLE");
+    return context.json({ error: "NATIVE_DELIVERY_UNAVAILABLE" }, 503);
+  });
   routes.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     await next();

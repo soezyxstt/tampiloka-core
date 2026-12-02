@@ -67,6 +67,9 @@ export default {
     const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
     try {
       await sweepNativeDeliveries(db, options);
+    } catch {
+      console.error("NATIVE_DELIVERY_SWEEP_FAILED");
+      throw new Error("NATIVE_DELIVERY_SWEEP_FAILED");
     } finally {
       client.close();
     }
