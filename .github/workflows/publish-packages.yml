@@ -29,6 +29,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
+      - run: node --test scripts/publish-packages.test.mjs
       - name: Pack the verified workspace packages
         run: |
           mkdir -p "$RUNNER_TEMP/core-packages"
@@ -48,10 +49,16 @@ jobs:
     if: github.repository_owner == 'tampiloka' && (github.event_name == 'release' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: core-package-registry
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -64,8 +71,4 @@ jobs:
       - name: Publish verified archives
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for archive in "$RUNNER_TEMP"/core-packages/*.tgz; do
-            npm publish "$archive" --registry https://npm.pkg.github.com/
-          done
+        run: node scripts/publish-packages.mjs https://npm.pkg.github.com/ "$RUNNER_TEMP"/core-packages/*.tgz
