@@ -20,7 +20,7 @@ try {
   try {
     await bootstrapIdentitySchema(client);
     await provisionPortal(db, portal);
-    console.log("Identity schema and first-party portal registration verified");
+    console.log("Identity schema and first-party web and native registrations verified");
   } finally {
     client.close();
   }

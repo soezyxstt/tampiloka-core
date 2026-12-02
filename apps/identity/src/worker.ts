@@ -1,7 +1,7 @@
 import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
-import { getPortalConfig } from "./portal.js";
+import { getPortalConfig, NATIVE_WEBVIEW_ORIGINS } from "./portal.js";
 
 export interface WorkerEnv {
   DATABASE_URL: string;
@@ -29,10 +29,10 @@ export default {
       url: env.DATABASE_URL,
       authToken: env.DATABASE_AUTH_TOKEN,
     });
-    const trustedOrigins = (env.TRUSTED_ORIGINS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const trustedOrigins = [...new Set([
+      ...(env.TRUSTED_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean),
+      ...NATIVE_WEBVIEW_ORIGINS,
+    ])];
 
     const auth = createIdentityAuth({
       db,
