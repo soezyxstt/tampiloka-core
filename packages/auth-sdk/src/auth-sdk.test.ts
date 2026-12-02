@@ -22,10 +22,12 @@ describe("@tampiloka/auth-sdk", () => {
         redirectUri: "tampiloka://auth/callback",
         codeChallenge: challenge,
         state: "state-123",
+        resource: "https://auth.tampiloka.site",
       }),
     );
     expect(url.pathname).toBe("/api/auth/oauth2/authorize");
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(url.searchParams.get("resource")).toBe("https://auth.tampiloka.site");
     expect(url.searchParams.get("redirect_uri")).toBe(
       "tampiloka://auth/callback",
     );

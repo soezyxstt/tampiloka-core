@@ -1,0 +1,8 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tampiloka-identity-staging",
+  "main": "src/staging-bootstrap.ts",
+  "compatibility_date": "2025-04-01",
+  "workers_dev": false,
+  "preview_urls": false
+}

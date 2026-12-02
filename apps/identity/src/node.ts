@@ -1,14 +1,19 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { serve } from "@hono/node-server";
-import { createIdentityAuth } from "./auth.js";
+import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
 const databaseUrl = process.env.DATABASE_URL ?? "file:.data/identity.db";
 const baseURL = process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`;
+const issuer = new URL(baseURL).origin;
+const portal = process.env.PORTAL_REDIRECT_URI
+  ? getPortalConfig(baseURL, process.env.PORTAL_REDIRECT_URI)
+  : undefined;
 const secret =
   process.env.BETTER_AUTH_SECRET ??
   "dev-only-tampiloka-identity-secret-change-in-production-32chars";
@@ -29,7 +34,7 @@ await bootstrapIdentitySchema(client);
 
 const trustedOrigins = (
   process.env.TRUSTED_ORIGINS ??
-  "http://127.0.0.1:3000,http://127.0.0.1:5173,http://localhost:3000,http://localhost:5173"
+  "http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:5175,http://localhost:3000,http://localhost:5173,http://localhost:5175"
 )
   .split(",")
   .map((s) => s.trim())
@@ -39,21 +44,22 @@ const auth = createIdentityAuth({
   db,
   secret,
   baseURL,
+  issuer,
   trustedOrigins,
   loginPage: process.env.LOGIN_PAGE_URL,
   consentPage: process.env.CONSENT_PAGE_URL,
-  google:
-    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
-      ? {
-          clientId: process.env.GOOGLE_CLIENT_ID,
-          clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        }
-      : undefined,
+  google: getEnabledGoogleProvider({
+    GOOGLE_SIGN_IN_ENABLED: process.env.GOOGLE_SIGN_IN_ENABLED,
+    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+  }),
 });
 
 const app = createIdentityApp({
   db,
   auth,
+  issuer,
+  portal,
   trustedOrigins,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,
 });

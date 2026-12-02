@@ -3,6 +3,10 @@ import { cors } from "hono/cors";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
+  oauthProviderAuthServerMetadata,
+  oauthProviderOpenIdConfigMetadata,
+} from "@better-auth/oauth-provider";
+import {
   AccessIntrospectRequestSchema,
   CreateInvitationInputSchema,
   CreateOrganizationInputSchema,
@@ -23,6 +27,7 @@ import {
 } from "@tampiloka/contracts";
 import type { IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
+import { isPortalReady, WORKSPACE_SCOPE, type PortalConfig } from "./portal.js";
 import {
   invitations,
   memberships,
@@ -37,6 +42,8 @@ export interface CreateIdentityAppOptions {
   db: IdentityDb;
   auth: IdentityAuth;
   issuer?: string;
+  portal?: PortalConfig;
+  workerVersion?: string;
   trustedOrigins?: string[];
   /**
    * Allowed origins/host patterns for `service_instances.baseUrl` registration.
@@ -126,7 +133,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     cors({
       origin: (origin) => {
         if (!origin) return origin;
-        if (!options.trustedOrigins || options.trustedOrigins.length === 0) {
+        if (!options.trustedOrigins) {
           return origin;
         }
         return options.trustedOrigins.includes(origin) ? origin : "";
@@ -144,6 +151,24 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   app.get("/health", (c) =>
     c.json({ ok: true, service: "tampiloka-identity" }),
   );
+
+  app.get("/ready", async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (options.workerVersion) c.header("X-Tampiloka-Worker-Version", options.workerVersion);
+    try {
+      if (options.portal && await isPortalReady(db, options.portal)) {
+        return c.json({ ok: true, service: "tampiloka-identity" });
+      }
+    } catch {
+      // Readiness exposes status only, including when the database is unavailable.
+    }
+    return c.json({ ok: false, service: "tampiloka-identity" }, 503);
+  });
+
+  const openIdMetadata = oauthProviderOpenIdConfigMetadata(auth);
+  const oauthMetadata = oauthProviderAuthServerMetadata(auth);
+  app.get("/.well-known/openid-configuration", (c) => openIdMetadata(c.req.raw));
+  app.get("/.well-known/oauth-authorization-server", (c) => oauthMetadata(c.req.raw));
 
   // Standard OIDC JWKS discovery alias
   app.get("/.well-known/jwks.json", async (c) => {
@@ -176,6 +201,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     // 1. Check Bearer JWT first if present
     const authHeader = req.headers.get("authorization");
     if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      const issuer = options.portal?.issuer ?? options.issuer;
+      if (!issuer) return null;
       const token = authHeader.replace(/^Bearer\s+/i, "").trim();
       try {
         const jwksUrl = new URL("/api/auth/jwks", req.url);
@@ -185,8 +212,13 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         if (!jwksRes.ok) return null;
         const jwks = (await jwksRes.json()) as JSONWebKeySet;
         const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
-          issuer: options.issuer,
+          issuer,
+          audience: issuer,
+          typ: "at+jwt",
         });
+        if (
+          typeof payload.scope !== "string" || !payload.scope.split(" ").includes(WORKSPACE_SCOPE)
+        ) return null;
         if (typeof payload.sub !== "string" || !payload.sub) return null;
 
         const [dbUser] = await db
@@ -227,21 +259,23 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     userId: string,
     organizationId?: string,
   ): Promise<RoleAssignment[]> {
-    const rows = organizationId
-      ? await db
-          .select()
-          .from(roleAssignments)
-          .where(
-            and(
-              eq(roleAssignments.userId, userId),
-              eq(roleAssignments.organizationId, organizationId),
-            ),
-          )
-      : await db
-          .select()
-          .from(roleAssignments)
-          .where(eq(roleAssignments.userId, userId));
-    return rows.map(mapRoleRow);
+    const rows = await db
+      .select({ assignment: roleAssignments })
+      .from(roleAssignments)
+      .innerJoin(memberships, and(
+        eq(memberships.organizationId, roleAssignments.organizationId),
+        eq(memberships.userId, roleAssignments.userId),
+        eq(memberships.status, "active"),
+      ))
+      .innerJoin(organizations, and(
+        eq(organizations.id, roleAssignments.organizationId),
+        eq(organizations.status, "active"),
+      ))
+      .where(and(
+        eq(roleAssignments.userId, userId),
+        organizationId === undefined ? undefined : eq(roleAssignments.organizationId, organizationId),
+      ));
+    return rows.map(({ assignment }) => mapRoleRow(assignment));
   }
 
   // -------------------------------------------------------------------------

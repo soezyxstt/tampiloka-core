@@ -4,18 +4,30 @@ import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
+import { PORTAL_SCOPES } from "./portal.js";
 
 export interface CreateIdentityAuthOptions {
   db: IdentityDb;
   secret: string;
   baseURL: string;
   trustedOrigins?: string[];
+  issuer?: string;
   loginPage?: string;
   consentPage?: string;
   google?: {
     clientId: string;
     clientSecret: string;
   };
+}
+
+export function getEnabledGoogleProvider(settings: {
+  GOOGLE_SIGN_IN_ENABLED?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+}): CreateIdentityAuthOptions["google"] {
+  const { GOOGLE_SIGN_IN_ENABLED, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } = settings;
+  if (GOOGLE_SIGN_IN_ENABLED !== "true" || !GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return;
+  return { clientId: GOOGLE_CLIENT_ID, clientSecret: GOOGLE_CLIENT_SECRET };
 }
 
 export function createIdentityAuth(options: CreateIdentityAuthOptions) {
@@ -43,18 +55,16 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
       jwt({
         jwt: {
           expirationTime: "15m",
+          issuer: options.issuer,
         },
       }),
       oauthProvider({
         loginPage: options.loginPage ?? "/sign-in",
         consentPage: options.consentPage ?? "/consent",
-        scopes: [
-          "openid",
-          "profile",
-          "email",
-          "offline_access",
-          "tampiloka:workspaces",
-        ],
+        scopes: PORTAL_SCOPES,
+        accessTokenExpiresIn: 15 * 60,
+        allowDynamicClientRegistration: false,
+        enforcePerClientResources: true,
       }),
     ],
   });

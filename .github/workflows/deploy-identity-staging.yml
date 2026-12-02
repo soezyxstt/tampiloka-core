@@ -1,0 +1,134 @@
+name: Deploy Identity staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identity-staging
+  cancel-in-progress: false
+
+env:
+  BETTER_AUTH_URL: https://auth-staging.tampiloka.site
+  PORTAL_REDIRECT_URI: https://app-staging.tampiloka.site/auth/callback
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - run: node --test .github/scripts/identity-staging.test.mjs
+      - name: Verify Worker bundle
+        run: pnpm --filter @tampiloka/identity exec wrangler versions upload --env staging --dry-run
+      - name: Validate staging settings and record the active Worker version
+        id: preflight
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_SIGN_IN_ENABLED: ${{ vars.GOOGLE_SIGN_IN_ENABLED || 'false' }}
+        run: |
+          set -euo pipefail
+          previous="$(node .github/scripts/identity-staging.mjs preflight)"
+          echo "version=$previous" >> "$GITHUB_OUTPUT"
+      - name: Bootstrap a new private staging Worker
+        id: bootstrap
+        if: steps.preflight.outputs.version == ''
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          export WRANGLER_OUTPUT_FILE_PATH="$(mktemp)"
+          trap 'rm -f -- "$WRANGLER_OUTPUT_FILE_PATH"' EXIT
+          node .github/scripts/identity-staging.mjs bootstrap
+          pnpm --filter @tampiloka/identity exec wrangler deploy --config wrangler.staging-bootstrap.jsonc
+          version="$(jq -ser 'map(select(.type == "deploy")) | last | .version_id | select(test("^[0-9a-f-]{36}$"))' "$WRANGLER_OUTPUT_FILE_PATH")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Apply staging schema and register the portal
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @tampiloka/identity run provision
+      - name: Upload the candidate without routing traffic
+        id: upload
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_SIGN_IN_ENABLED: ${{ vars.GOOGLE_SIGN_IN_ENABLED || 'false' }}
+        run: |
+          set -euo pipefail
+          export WRANGLER_OUTPUT_FILE_PATH="$(mktemp)"
+          trap 'rm -f -- "$WRANGLER_OUTPUT_FILE_PATH"' EXIT
+          node --input-type=module <<'NODE' | pnpm --filter @tampiloka/identity exec wrangler versions upload --env staging --secrets-file /dev/stdin --var "GOOGLE_SIGN_IN_ENABLED:$GOOGLE_SIGN_IN_ENABLED"
+          const required = ["DATABASE_URL", "DATABASE_AUTH_TOKEN", "BETTER_AUTH_SECRET", "INTROSPECTION_API_KEY"];
+          const optional = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
+          const keys = process.env.GOOGLE_SIGN_IN_ENABLED === "true" ? [...required, ...optional] : required;
+          process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
+          NODE
+          version="$(jq -ser 'map(select(.type == "version-upload" and .wrangler_environment == "staging")) | last | .version_id | select(test("^[0-9a-f-]{36}$"))' "$WRANGLER_OUTPUT_FILE_PATH")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Activate the candidate and sync the staging domain
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PREVIOUS_VERSION: ${{ steps.preflight.outputs.version || steps.bootstrap.outputs.version }}
+          CANDIDATE_VERSION: ${{ steps.upload.outputs.version }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/identity-staging.mjs activate
+          pnpm --filter @tampiloka/identity exec wrangler triggers deploy --env staging
+      - name: Verify public readiness and issuer
+        id: smoke
+        env:
+          CANDIDATE_VERSION: ${{ steps.upload.outputs.version }}
+        run: |
+          set -euo pipefail
+          ready=false
+          for attempt in 1 2 3 4 5; do
+            if headers="$(curl --fail --silent --show-error --max-time 15 --dump-header - --output /dev/null "$BETTER_AUTH_URL/ready")" &&
+              awk -v expected="$CANDIDATE_VERSION" 'tolower($1) == "x-tampiloka-worker-version:" && $2 == expected { found=1 } END { exit !found }' <<< "${headers//$'\r'/}"; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          "$ready"
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/openid-configuration" |
+            jq -e --arg issuer "$BETTER_AUTH_URL" '.issuer == $issuer and (.code_challenge_methods_supported | index("S256") != null)' > /dev/null
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/jwks.json" |
+            jq -e '.keys | any(.kid != null and .kty != null)' > /dev/null
+      - name: Restore the previous staging Worker after an incomplete release
+        if: ${{ always() && steps.upload.outputs.version != '' && steps.smoke.outcome != 'success' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PREVIOUS_VERSION: ${{ steps.preflight.outputs.version || steps.bootstrap.outputs.version }}
+          CANDIDATE_VERSION: ${{ steps.upload.outputs.version }}
+        run: node .github/scripts/identity-staging.mjs rollback
