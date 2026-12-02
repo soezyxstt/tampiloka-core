@@ -6,12 +6,19 @@ import { expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { decodeJwt } from "jose";
 import { createIdentityApp } from "./app.js";
-import { createIdentityAuth } from "./auth.js";
+import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { provisionPortal } from "./db/provision.js";
 import { oauthClientResource, oauthResource } from "./db/schema.js";
 import { getPortalConfig, PORTAL_CLIENT_ID, PORTAL_SCOPES } from "./portal.js";
+
+it("turns Google sign-in off when a prior pair of OAuth credentials is retained", () => {
+  const retained = { GOOGLE_CLIENT_ID: "sample-app", GOOGLE_CLIENT_SECRET: "sample-secret" };
+  expect(getEnabledGoogleProvider({ ...retained, GOOGLE_SIGN_IN_ENABLED: "true" })).toBeDefined();
+  expect(getEnabledGoogleProvider({ ...retained, GOOGLE_SIGN_IN_ENABLED: "false" })).toBeUndefined();
+  expect(getEnabledGoogleProvider({ ...retained })).toBeUndefined();
+});
 
 it("provisions a fresh database and completes first-party PKCE with real OIDC tokens", async () => {
   const portal = getPortalConfig("https://identity.test", "https://app.test/auth/callback");

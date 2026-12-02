@@ -20,6 +20,16 @@ export interface CreateIdentityAuthOptions {
   };
 }
 
+export function getEnabledGoogleProvider(settings: {
+  GOOGLE_SIGN_IN_ENABLED?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+}): CreateIdentityAuthOptions["google"] {
+  const { GOOGLE_SIGN_IN_ENABLED, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } = settings;
+  if (GOOGLE_SIGN_IN_ENABLED !== "true" || !GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return;
+  return { clientId: GOOGLE_CLIENT_ID, clientSecret: GOOGLE_CLIENT_SECRET };
+}
+
 export function createIdentityAuth(options: CreateIdentityAuthOptions) {
   const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
   if (options.google?.clientId && options.google?.clientSecret) {
