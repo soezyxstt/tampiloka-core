@@ -1,6 +1,8 @@
 import {
   index,
   integer,
+  primaryKey,
+  real,
   sqliteTable,
   text,
   uniqueIndex,
@@ -452,3 +454,83 @@ export const nativePushDeliveries = sqliteTable("native_push_deliveries", {
   attempts: integer("attempts").notNull().default(0),
   doneAt: integer("done_at"),
 });
+
+export const internalAdminGrants = sqliteTable(
+  "internal_admin_grants",
+  {
+    userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+    capability: text("capability").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.capability] })],
+);
+
+export const outletGeofences = sqliteTable("outlet_geofences", {
+  outletId: text("outlet_id").primaryKey().references(() => outlets.id, { onDelete: "cascade" }),
+  latitude: real("latitude").notNull(),
+  longitude: real("longitude").notNull(),
+  radiusMeters: integer("radius_meters").notNull(),
+});
+
+export const serviceDomains = sqliteTable(
+  "service_domains",
+  {
+    hostname: text("hostname").primaryKey(),
+    serviceInstanceId: text("service_instance_id").notNull()
+      .references(() => serviceInstances.id, { onDelete: "cascade" }),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("service_domains_instance_idx").on(table.serviceInstanceId)],
+);
+
+export const organizationEntitlements = sqliteTable(
+  "organization_entitlements",
+  {
+    organizationId: text("organization_id").notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    code: text("code").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.organizationId, table.code] })],
+);
+
+export const outletEntitlements = sqliteTable(
+  "outlet_entitlements",
+  {
+    outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
+    code: text("code").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.outletId, table.code] })],
+);
+
+export const workspaceFeedback = sqliteTable(
+  "workspace_feedback",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id").notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    submittedByUserId: text("submitted_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    source: text("source").notNull(),
+    message: text("message").notNull(),
+    appVersion: text("app_version"),
+    deviceJson: text("device_json"),
+    createdAt: text("created_at").notNull(),
+    resolvedAt: text("resolved_at"),
+    resolvedByUserId: text("resolved_by_user_id").references(() => user.id, { onDelete: "set null" }),
+  },
+  (table) => [index("workspace_feedback_org_created_idx").on(table.organizationId, table.createdAt)],
+);
+
+export const workspaceFeedbackScreenshots = sqliteTable(
+  "workspace_feedback_screenshots",
+  {
+    feedbackId: text("feedback_id").primaryKey()
+      .references(() => workspaceFeedback.id, { onDelete: "cascade" }),
+    mimeType: text("mime_type", { enum: ["image/png", "image/jpeg"] }).notNull(),
+    dataBase64: text("data_base64").notNull(),
+    expiresAt: text("expires_at").notNull(),
+  },
+  (table) => [index("workspace_feedback_screenshots_expiry_idx").on(table.expiresAt)],
+);

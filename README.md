@@ -26,11 +26,11 @@ Workflow **Deploy Identity staging** dijalankan manual melalui GitHub Actions. W
 
 Workflow memeriksa konfigurasi dan mencatat versi Worker staging yang aktif sebelum migrasi. Saat Worker belum ada, workflow membuat versi awal yang privat dan mengembalikan HTTP 503. Versi kandidat diunggah dan ID-nya dicatat sebelum aktivasi. Jika aktivasi, pengaitan domain, atau pemeriksaan publik gagal, workflow memulihkan versi sebelumnya selama kandidat masih aktif. Jika Cloudflare menolak rollback karena binding berubah, periksa riwayat deploy dan terapkan versi kode yang diketahui baik dengan binding yang berlaku. Rollback versi Worker tidak memulihkan database Turso atau pengaitan domain.
 
-Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan SQL di `apps/identity/drizzle/0001_identity.sql` dan mendaftarkan dua client first-party. Client web `tampiloka-app` memakai `PORTAL_REDIRECT_URI`. Client native `tampiloka-app-native` memakai `tampiloka://auth/callback`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan kedua registrasi pada database.
+Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di `apps/identity/drizzle/` dan mendaftarkan dua client first-party. Client web `tampiloka-app` memakai `PORTAL_REDIRECT_URI`. Client native `tampiloka-app-native` memakai `tampiloka://auth/callback`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan kedua registrasi pada database.
 
 Kedua client publik memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
 
-WebView mengirim permintaan tanpa cookie ke endpoint token dan revocation OAuth, serta memakai access token Bearer untuk `/v1/me/workspaces`. Halaman login dan sesi berbasis cookie hanya menggunakan origin web tepercaya.
+WebView mengirim permintaan tanpa cookie ke endpoint token dan revocation OAuth, serta memakai access token Bearer untuk `/v1/me/workspaces` dan pengiriman masukan organisasi. Halaman login dan sesi berbasis cookie hanya menggunakan origin web tepercaya.
 
 `pnpm --filter @tampiloka/identity test --testNamePattern native` menjalankan alur otorisasi, callback, pertukaran kode, refresh, CORS, dan akses workspace dengan Better Auth serta database SQLite lokal. Pembukaan aplikasi dari browser sistem dan origin WebView pada perangkat perlu diuji dengan aplikasi yang terpasang.
 
@@ -74,3 +74,41 @@ Registrasi seluler kedaluwarsa setelah 24 jam dan diperbarui saat aplikasi
 dibuka. Event desktop dan token kedaluwarsa dibersihkan oleh dispatcher.
 Verifikasi status kirim pada perangkat fisik dan environment provider yang
 sesuai sebelum mengaktifkan notifikasi bagi staf.
+
+## Konsol administrasi internal
+
+Konsol memakai sesi Identity dan akun dengan email terverifikasi. Peran organisasi
+tetap mengatur akses produk, sedangkan izin internal diberikan melalui perintah
+provisioning pada database yang dituju. Berikan hanya kemampuan yang diperlukan.
+
+| Kemampuan | Akses |
+| --- | --- |
+| `directory` | Kelola bisnis, outlet, geofence, layanan, dan pendaftaran domain. |
+| `staff` | Buat undangan pemilik atau staf, lihat anggota, dan kelola peran. |
+| `entitlements` | Tetapkan add-on organisasi dan pengecualian per outlet. |
+| `feedback` | Baca dan selesaikan masukan pengguna. |
+
+Setelah migrasi diterapkan, jalankan perintah berikut dalam sesi `infisical run`
+untuk lingkungan yang dituju. Daftar kemampuan menggantikan izin internal akun
+tersebut. Gunakan `--revoke` sebagai pengganti daftar untuk mencabut semuanya.
+
+```bash
+pnpm --filter @tampiloka/identity run provision:admin operator@example.test directory staff
+```
+
+Tambahkan origin konsol yang disetujui ke `TRUSTED_ORIGINS` saat menyiapkan
+lingkungan. Perubahan domain hanya mencatat asosiasi di Identity. Routing,
+sertifikat, dan verifikasi DNS memerlukan penyiapan hosting terpisah.
+
+Permintaan `POST /v1/organizations/:orgId/feedback` memakai sesi atau access
+token Identity milik anggota aktif. Kirim `source` (`web`, `mobile`, atau
+`desktop`) dan `message` sepanjang 1–2.000 karakter. Klien dapat menyertakan
+`appVersion`, `device` berisi `os`, `osVersion`, dan `model`, serta
+`screenshot` berisi `mimeType` dan `dataBase64`. Lampiran PNG atau JPEG
+dibatasi 256 KiB dan unduhannya hanya tersedia untuk petugas masukan selama
+30 hari. Identity membersihkan lampiran kedaluwarsa setiap jam, termasuk
+ketika tidak ada permintaan. Gunakan `submitWorkspaceFeedback` dari SDK
+untuk access token seluler atau desktop.
+
+Introspection untuk akses aktif juga menyediakan geofence dan add-on efektif.
+Produk tetap menentukan cara menggunakan informasi tersebut.

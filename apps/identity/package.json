@@ -11,7 +11,8 @@
     "test": "vitest run",
     "deploy": "wrangler deploy",
     "pump-push": "tsx src/pump-push.ts",
-    "provision": "tsx src/provision.ts"
+    "provision": "tsx src/provision.ts",
+    "provision:admin": "tsx src/provision-admin.ts"
   },
   "dependencies": {
     "@better-auth/oauth-provider": "1.7.15",

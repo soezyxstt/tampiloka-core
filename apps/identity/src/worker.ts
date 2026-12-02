@@ -3,6 +3,7 @@ import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
 import { sweepNativeDeliveries } from "./native-delivery.js";
 import { nativeDeliveryOptions } from "./native-providers.js";
+import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig } from "./portal.js";
 
 type NativeProviderEnv = Parameters<typeof nativeDeliveryOptions>[0];
@@ -58,15 +59,19 @@ export default {
 
     return app.fetch(request);
   },
-  async scheduled(_controller: unknown, env: WorkerEnv) {
+  async scheduled(controller: { cron: string }, env: WorkerEnv) {
     const options = nativeDeliveryOptions(env);
-    if (!options.publisherKey || !env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) return;
+    const feedback = controller.cron === "0 * * * *";
+    if (!feedback && !options.publisherKey) return;
+    if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) throw new Error("IDENTITY_DATABASE_UNAVAILABLE");
     const { client, db } = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
     try {
-      await sweepNativeDeliveries(db, options);
+      if (feedback) await purgeExpiredFeedbackScreenshots(db);
+      else await sweepNativeDeliveries(db, options);
     } catch {
-      console.error("NATIVE_DELIVERY_SWEEP_FAILED");
-      throw new Error("NATIVE_DELIVERY_SWEEP_FAILED");
+      const message = feedback ? "FEEDBACK_RETENTION_FAILED" : "NATIVE_DELIVERY_SWEEP_FAILED";
+      console.error(message);
+      throw new Error(message);
     } finally {
       client.close();
     }
