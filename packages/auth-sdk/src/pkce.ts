@@ -29,6 +29,7 @@ export interface BuildAuthorizeUrlOptions {
   codeChallenge: string;
   state: string;
   scopes?: string[];
+  resource?: string;
   returnTo?: string;
 }
 
@@ -52,6 +53,9 @@ export function buildAuthorizeUrl(options: BuildAuthorizeUrlOptions): string {
   url.searchParams.set("code_challenge", options.codeChallenge);
   url.searchParams.set("code_challenge_method", "S256");
   url.searchParams.set("state", options.state);
+  if (options.resource) {
+    url.searchParams.set("resource", options.resource);
+  }
   if (options.returnTo) {
     url.searchParams.set("return_to", options.returnTo);
   }
@@ -65,6 +69,7 @@ export interface ExchangeCodeOptions {
   code: string;
   redirectUri: string;
   codeVerifier: string;
+  resource?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -91,6 +96,9 @@ export async function exchangeAuthorizationCode(
   });
   if (options.clientSecret) {
     body.set("client_secret", options.clientSecret);
+  }
+  if (options.resource) {
+    body.set("resource", options.resource);
   }
 
   const res = await fetchFn(tokenUrl.toString(), {

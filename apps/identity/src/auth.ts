@@ -4,12 +4,14 @@ import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
+import { PORTAL_SCOPES } from "./portal.js";
 
 export interface CreateIdentityAuthOptions {
   db: IdentityDb;
   secret: string;
   baseURL: string;
   trustedOrigins?: string[];
+  issuer?: string;
   loginPage?: string;
   consentPage?: string;
   google?: {
@@ -43,18 +45,16 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
       jwt({
         jwt: {
           expirationTime: "15m",
+          issuer: options.issuer,
         },
       }),
       oauthProvider({
         loginPage: options.loginPage ?? "/sign-in",
         consentPage: options.consentPage ?? "/consent",
-        scopes: [
-          "openid",
-          "profile",
-          "email",
-          "offline_access",
-          "tampiloka:workspaces",
-        ],
+        scopes: PORTAL_SCOPES,
+        accessTokenExpiresIn: 15 * 60,
+        allowDynamicClientRegistration: false,
+        enforcePerClientResources: true,
       }),
     ],
   });

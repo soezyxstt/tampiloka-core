@@ -1,0 +1,130 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { decodeJwt } from "jose";
+import { createIdentityApp } from "./app.js";
+import { createIdentityAuth } from "./auth.js";
+import { bootstrapIdentitySchema } from "./db/bootstrap.js";
+import { createIdentityDb } from "./db/index.js";
+import { provisionPortal } from "./db/provision.js";
+import { getPortalConfig, PORTAL_CLIENT_ID, PORTAL_SCOPES } from "./portal.js";
+
+it("provisions a fresh database and completes first-party PKCE with real OIDC tokens", async () => {
+  const portal = getPortalConfig("https://identity.test", "https://app.test/auth/callback");
+  const loginPage = "https://studio.test/auth/sign-in";
+  const origin = new URL(loginPage).origin;
+  const databaseDirectory = mkdtempSync(join(tmpdir(), "tampiloka-portal-test-"));
+  const { client, db } = createIdentityDb({ url: `file:${join(databaseDirectory, "identity.db")}` });
+  const auth = createIdentityAuth({
+    db,
+    secret: "test-only-secret-at-least-thirty-two-characters",
+    baseURL: portal.issuer,
+    issuer: portal.issuer,
+    trustedOrigins: [origin, "https://app.test"],
+    loginPage,
+  });
+  const app = createIdentityApp({ db, auth, portal, trustedOrigins: [origin, "https://app.test"] });
+  const request = (path: string, init?: RequestInit) => app.request(portal.issuer + path, init);
+  const tokenRequest = (data: Record<string, string>) => request("/api/auth/oauth2/token", {
+    method: "POST",
+    body: new URLSearchParams({ client_id: PORTAL_CLIENT_ID, resource: portal.issuer, ...data }),
+  });
+
+  try {
+    expect((await request("/health")).status).toBe(200);
+    expect((await request("/ready")).status).toBe(503);
+    await bootstrapIdentitySchema(client);
+    expect((await request("/ready")).status).toBe(503);
+    await provisionPortal(db, portal);
+    await provisionPortal(db, portal);
+    await expect(provisionPortal(db, getPortalConfig(portal.issuer, "https://other.test/auth/callback")))
+      .rejects.toThrow("Existing portal registration differs");
+    expect((await request("/ready")).status).toBe(200);
+
+    const discovery = await request("/.well-known/openid-configuration");
+    expect(discovery.status).toBe(200);
+    expect(await discovery.json()).toMatchObject({
+      issuer: portal.issuer,
+      code_challenge_methods_supported: ["S256"],
+    });
+
+    const credentials = { email: "owner@portal.test", password: "sample-passphrase-1234" };
+    const signUp = await request("/api/auth/sign-up/email", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ name: "Portal Owner", ...credentials }),
+    });
+    expect(signUp.status).toBe(200);
+    await bootstrapIdentitySchema(client);
+
+    const verifier = "test-verifier-thirty-two-random-bytes-placeholder";
+    const state = "portal-state";
+    const authorize = await request("/api/auth/oauth2/authorize?" + new URLSearchParams({
+      response_type: "code",
+      client_id: PORTAL_CLIENT_ID,
+      redirect_uri: portal.redirectUri,
+      scope: PORTAL_SCOPES.join(" "),
+      resource: portal.issuer,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      state,
+    }));
+    expect(authorize.status).toBe(302);
+    const signInUrl = new URL(authorize.headers.get("location")!);
+    expect(signInUrl.href.split("?")[0]).toBe(loginPage);
+    expect(signInUrl.searchParams.has("sig")).toBe(true);
+
+    const signIn = await request("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json", origin },
+      body: JSON.stringify({ ...credentials, oauth_query: signInUrl.search.slice(1) }),
+    });
+    expect(signIn.status).toBe(200);
+    const continuation = await signIn.json() as { url: string; redirect: boolean };
+    expect(continuation.redirect).toBe(true);
+    const callback = new URL(continuation.url);
+    expect(callback.href.split("?")[0]).toBe(portal.redirectUri);
+    expect(callback.searchParams.get("state")).toBe(state);
+    expect(callback.searchParams.get("iss")).toBe(portal.issuer);
+    const tokenResponse = await tokenRequest({
+      grant_type: "authorization_code",
+      code: callback.searchParams.get("code")!,
+      redirect_uri: portal.redirectUri,
+      code_verifier: verifier,
+    });
+    expect(tokenResponse.status).toBe(200);
+    const token = await tokenResponse.json() as { access_token: string; refresh_token: string; id_token: string };
+    const claims = decodeJwt(token.access_token);
+    expect([claims.aud].flat()).toContain(portal.issuer);
+    expect(claims).toMatchObject({
+      iss: portal.issuer,
+      scope: expect.stringContaining("tampiloka:workspaces"),
+    });
+    const workspaces = (bearer: string) => request("/v1/me/workspaces", {
+      headers: { authorization: `Bearer ${bearer}` },
+    });
+    expect((await workspaces(token.access_token)).status).toBe(200);
+    expect((await workspaces(token.id_token)).status).toBe(401);
+
+    const refresh = await tokenRequest({ grant_type: "refresh_token", refresh_token: token.refresh_token });
+    expect(refresh.status).toBe(200);
+    const rotated = await refresh.json() as typeof token;
+    expect((await workspaces(rotated.access_token)).status).toBe(200);
+    const revoke = await request("/api/auth/oauth2/revoke", {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: PORTAL_CLIENT_ID,
+        token: rotated.refresh_token,
+        token_type_hint: "refresh_token",
+      }),
+    });
+    expect(revoke.status).toBe(200);
+    expect((await tokenRequest({ grant_type: "refresh_token", refresh_token: rotated.refresh_token })).ok)
+      .toBe(false);
+  } finally {
+    client.close();
+    rmSync(databaseDirectory, { recursive: true, force: true });
+  }
+}, 15_000);

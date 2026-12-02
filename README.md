@@ -20,4 +20,21 @@ pnpm dev:identity    # jalankan server identity lokal di http://127.0.0.1:8788
 
 ## Konfigurasi `apps/identity`
 
-Salin `apps/identity/.env.example` menjadi `apps/identity/.env` untuk development lokal. Secara default mode lokal memakai SQLite lokal (`file:.data/identity.db`); untuk produksi isi `DATABASE_URL` dan `DATABASE_AUTH_TOKEN` dari **Turso**.
+Mode Node memakai SQLite lokal (`file:.data/identity.db`) secara default. Untuk database Turso, gunakan `infisical run` dengan project, environment, dan folder Identity Tampiloka yang sudah dikonfirmasi. Simpan nilai `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `BETTER_AUTH_SECRET`, dan `INTROSPECTION_API_KEY` di environment tersebut.
+
+Workflow **Deploy Identity staging** dijalankan manual melalui GitHub Actions. Workflow ini memakai environment GitHub `staging` yang terhubung dengan konfigurasi Infisical, Worker `tampiloka-identity-staging`, serta origin `https://auth-staging.tampiloka.site`. Siapkan database Turso terpisah, kredensial Cloudflare untuk Worker staging, dan izin domain sebelum dispatch. Jika login Google digunakan, isi kedua pengaturan Google dan daftarkan `https://auth-staging.tampiloka.site/api/auth/callback/google` di Google OAuth.
+
+Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan SQL di `apps/identity/drizzle/0001_identity.sql` dan mendaftarkan portal first-party `tampiloka-app` untuk `PORTAL_REDIRECT_URI`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan registrasi portal pada database.
+
+Client web meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`, dan menggunakan S256 PKCE. Discovery tersedia di `/.well-known/openid-configuration`. Registrasi first-party menggunakan satu callback web yang persis sama dengan konfigurasi portal. Client native memerlukan registrasi callback tersendiri.
+
+Untuk menjalankan PKCE dengan database SQLite dan portal lokal, gunakan host loopback yang sama untuk Identity, halaman masuk dan portal.
+
+```bash
+export DATABASE_URL=file:.data/identity.db
+export BETTER_AUTH_URL=http://127.0.0.1:8788
+export LOGIN_PAGE_URL=http://127.0.0.1:3000/auth/sign-in
+export PORTAL_REDIRECT_URI=http://127.0.0.1:5175/auth/callback
+pnpm --filter @tampiloka/identity run provision
+pnpm dev:identity
+```

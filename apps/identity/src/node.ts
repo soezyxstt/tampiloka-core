@@ -5,10 +5,14 @@ import { createIdentityAuth } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
+import { getPortalConfig } from "./portal.js";
 
 const port = Number(process.env.PORT ?? 8788);
 const databaseUrl = process.env.DATABASE_URL ?? "file:.data/identity.db";
 const baseURL = process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`;
+const portal = process.env.PORTAL_REDIRECT_URI
+  ? getPortalConfig(baseURL, process.env.PORTAL_REDIRECT_URI)
+  : undefined;
 const secret =
   process.env.BETTER_AUTH_SECRET ??
   "dev-only-tampiloka-identity-secret-change-in-production-32chars";
@@ -29,7 +33,7 @@ await bootstrapIdentitySchema(client);
 
 const trustedOrigins = (
   process.env.TRUSTED_ORIGINS ??
-  "http://127.0.0.1:3000,http://127.0.0.1:5173,http://localhost:3000,http://localhost:5173"
+  "http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:5175,http://localhost:3000,http://localhost:5173,http://localhost:5175"
 )
   .split(",")
   .map((s) => s.trim())
@@ -39,6 +43,7 @@ const auth = createIdentityAuth({
   db,
   secret,
   baseURL,
+  issuer: portal?.issuer,
   trustedOrigins,
   loginPage: process.env.LOGIN_PAGE_URL,
   consentPage: process.env.CONSENT_PAGE_URL,
@@ -54,6 +59,7 @@ const auth = createIdentityAuth({
 const app = createIdentityApp({
   db,
   auth,
+  portal,
   trustedOrigins,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,
 });

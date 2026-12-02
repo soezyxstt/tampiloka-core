@@ -1,0 +1,75 @@
+name: Deploy Identity staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identity-staging
+  cancel-in-progress: false
+
+env:
+  BETTER_AUTH_URL: https://auth-staging.tampiloka.site
+  PORTAL_REDIRECT_URI: https://app-staging.tampiloka.site/auth/callback
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - name: Verify Worker bundle
+        run: pnpm --filter @tampiloka/identity run deploy --env staging --dry-run
+      - name: Apply staging schema and register the portal
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          test -n "$DATABASE_AUTH_TOKEN"
+          pnpm --filter @tampiloka/identity run provision
+      - name: Deploy to Cloudflare staging
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' | pnpm --filter @tampiloka/identity run deploy --env staging --secrets-file /dev/stdin
+          const required = ["DATABASE_URL", "DATABASE_AUTH_TOKEN", "BETTER_AUTH_SECRET", "INTROSPECTION_API_KEY"];
+          const optional = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
+          for (const key of ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", ...required]) {
+            if (!process.env[key]) throw new Error("Missing staging setting " + key);
+          }
+          if (Boolean(process.env.GOOGLE_CLIENT_ID) !== Boolean(process.env.GOOGLE_CLIENT_SECRET)) {
+            throw new Error("Configure both staging Google settings together");
+          }
+          const keys = [...required, ...optional.filter((key) => process.env[key])];
+          process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
+          NODE
+      - name: Verify public readiness and issuer
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$BETTER_AUTH_URL/ready" > /dev/null
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/openid-configuration" |
+            jq -e --arg issuer "$BETTER_AUTH_URL" '.issuer == $issuer and (.code_challenge_methods_supported | index("S256") != null)' > /dev/null
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/jwks.json" |
+            jq -e '.keys | any(.kid != null and .kty != null)' > /dev/null
