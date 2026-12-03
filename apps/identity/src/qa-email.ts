@@ -74,7 +74,8 @@ export function stagingQaEmailOptions(baseURL: string, mailbox?: QaMailbox) {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ recipient: user.email, verificationUrl: url }),
-            redirect: "error",
+            // This Worker compatibility date supports manual redirects. Only 204 succeeds.
+            redirect: "manual",
           });
           if (response.status === 204) return;
         } catch {

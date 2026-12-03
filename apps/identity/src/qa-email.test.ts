@@ -41,7 +41,7 @@ it("verifies only allowlisted staging accounts and keeps their password-based se
       async fetch(url, init) {
         expect(url).toBe("https://qa-mailbox.internal/messages");
         expect(init.method).toBe("POST");
-        expect(init.redirect).toBe("error");
+        expect(init.redirect).toBe("manual");
         expect(new Headers(init.headers).get("content-type")).toBe("application/json");
         if (delivery === 0) throw new Error("Downstream binding failure");
         if (delivery !== 204) return new Response("Downstream error details", { status: delivery });
@@ -105,7 +105,7 @@ it("verifies only allowlisted staging accounts and keeps their password-based se
         expect((await resend(email, undefined, { ...env, QA_MAILBOX: undefined })).status).toBe(400);
         expect((await resend(email, undefined, { ...env, BETTER_AUTH_URL: "https://auth.tampiloka.site" })).status).toBe(400);
 
-        for (const failure of [502, 0]) {
+        for (const failure of [302, 502, 0]) {
           delivery = failure;
           const failed = await resend(email);
           expect(failed.status).toBe(503);
