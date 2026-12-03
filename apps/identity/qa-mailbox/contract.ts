@@ -46,8 +46,8 @@ export function parseVerificationUrl(value: string, recipient: string): Verifica
 
     const { iat, exp } = claims.data;
     const now = Math.floor(Date.now() / 1000);
-    if (iat > now + 10 || exp <= now || exp <= iat || exp - iat > MAX_LIFETIME_SECONDS) return;
-    return { token, issuedAt: iat, expiresAt: 1000 * Math.min(exp, now + MAX_LIFETIME_SECONDS) };
+    if (iat > now || exp <= now || exp <= iat || exp - iat > MAX_LIFETIME_SECONDS) return;
+    return { token, issuedAt: iat, expiresAt: exp * 1000 };
   } catch {
     return;
   }

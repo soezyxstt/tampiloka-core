@@ -1,10 +1,18 @@
 import { createEmailVerificationToken } from "better-auth/api";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestHarness } from "wrangler";
 import {
   CAPTURE_URL, MAX_LIFETIME_SECONDS, TAKE_URL, VERIFICATION_ENDPOINT,
   parseVerificationUrl, verificationUrl,
 } from "./contract.js";
+import mailbox, { Inbox } from "./worker.js";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {
+    constructor(readonly ctx: DurableObjectState) {}
+  },
+  WorkerEntrypoint: class {},
+}));
 
 const owner = "qa-owner@tampiloka.invalid";
 const cashier = "qa-cashier@tampiloka.invalid";
@@ -50,6 +58,7 @@ describe("staging QA mailbox", () => {
       testLink(cashier),
       testLink(owner, now - 601),
       testLink(owner, now, now + 601),
+      testLink(owner, Math.floor(Date.now() / 1000) + 10),
       "x".repeat(4097),
     ]) {
       expect((await capture(owner, invalid)).status).toBe(400);
@@ -66,7 +75,7 @@ describe("staging QA mailbox", () => {
     const { INBOXES } = await worker.getEnv();
     const ownerInbox = INBOXES.getByName(owner);
     const cashierInbox = INBOXES.getByName(cashier);
-    const ownerLink = testLink(owner);
+    const ownerLink = testLink(owner, now - 1);
     expect((await capture(owner, ownerLink)).status).toBe(204);
     expect(await cashierInbox.take()).toBeUndefined();
 
@@ -79,7 +88,7 @@ describe("staging QA mailbox", () => {
     expect((await capture(owner, ownerLink)).status).toBe(204);
     expect(await ownerInbox.take()).toBeUndefined();
 
-    const newLink = testLink(owner, now + 1);
+    const newLink = testLink(owner);
     expect((await capture(owner, newLink)).status).toBe(204);
     expect((await capture(owner, ownerLink)).status).toBe(204);
     const token = await ownerInbox.take();
@@ -103,4 +112,53 @@ describe("staging QA mailbox", () => {
     await inbox.capture({ token: "test-only", issuedAt: now - 601, expiresAt: Date.now() - 1 });
     expect(await inbox.take()).toBeUndefined();
   });
+});
+
+it("keeps a consumed delivery closed through alarm cleanup and redelivery", async () => {
+  const start = now * 1000;
+  const issuedAt = now + 10;
+  const expiresAt = (issuedAt + MAX_LIFETIME_SECONDS) * 1000;
+  const link = testLink(owner, issuedAt);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const records = new Map<string, unknown>();
+  let alarm: number | undefined;
+  const transaction = {
+    get: async (key: string) => records.get(key),
+    put: async (key: string, value: unknown) => { records.set(key, value); },
+    delete: async (key: string) => records.delete(key),
+    setAlarm: async (time: number) => { alarm = time; },
+  };
+  const storage = { transaction: <T>(run: (txn: typeof transaction) => Promise<T>) => run(transaction) };
+  const inbox = new Inbox({ storage } as unknown as DurableObjectState, {} as Env);
+  const env = { INBOXES: { getByName: () => inbox } } as unknown as Env;
+  const deliver = () => mailbox.fetch(new Request(CAPTURE_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ recipient: owner, verificationUrl: link }),
+  }), env);
+
+  try {
+    expect((await deliver()).status).toBe(400);
+    clock.mockReturnValue(issuedAt * 1000);
+    expect((await deliver()).status).toBe(204);
+    expect(Boolean(await inbox.take())).toBe(true);
+    expect(alarm).toBe(expiresAt);
+
+    clock.mockReturnValue(start + MAX_LIFETIME_SECONDS * 1000);
+    alarm = undefined;
+    await inbox.alarm();
+    expect(alarm).toBe(expiresAt);
+    expect((await deliver()).status).toBe(204);
+    expect(await inbox.take()).toBeUndefined();
+
+    clock.mockReturnValue(expiresAt);
+    alarm = undefined;
+    await inbox.alarm();
+    expect(records.size).toBe(0);
+    expect(alarm).toBeUndefined();
+    expect((await deliver()).status).toBe(400);
+    expect(await inbox.take()).toBeUndefined();
+  } finally {
+    clock.mockRestore();
+  }
 });

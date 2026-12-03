@@ -2,7 +2,7 @@
 
 `tampiloka-qa-mailbox-staging` receives verification mail for exactly three synthetic accounts. Its default Worker entrypoint accepts `POST https://qa-mailbox.internal/messages` with JSON `{recipient, verificationUrl}` from the staging Identity service binding `QA_MAILBOX`. It returns HTTP 204 after capture. The accepted addresses are `qa-owner@tampiloka.invalid`, `qa-cashier@tampiloka.invalid`, and `qa-outside@tampiloka.invalid`.
 
-Each inbox keeps the newest message for up to ten minutes. A successful take deletes its token in the same storage transaction. A storage alarm removes expired entries and delivery retry markers. Capture stores only the token. Retrieval reconstructs its staging verification URL without the caller's optional redirect, so Better Auth can verify the token and respond directly.
+Each inbox keeps the newest message until its signed expiry, for up to ten minutes. Capture rejects tokens issued in the future. A successful take deletes its token in the same storage transaction and keeps a retry marker until signed expiry. Capture stores only the token. Retrieval reconstructs its staging verification URL without the caller's optional redirect, so Better Auth can verify the token and respond directly.
 
 ## Deploy
 
@@ -15,7 +15,7 @@ WRANGLER_SEND_METRICS=false WRANGLER_WRITE_LOGS=false WRANGLER_LOG=none \
 
 ## Use from the QA runner
 
-Run under the same staging Infisical paths and disable network tracing, browser recording, and request logging. `openQaMailbox()` in `operator.ts` uses `wrangler.operator.jsonc` and Wrangler's authenticated remote service binding to connect to the named `MailboxOperator` entrypoint. Provide the Cloudflare credential only to the authorized runner process.
+Run under the same staging Infisical paths and disable network tracing, browser recording, and request logging. `openQaMailbox()` in `operator.ts` uses `wrangler.operator.jsonc` and Wrangler's authenticated remote service binding to connect to the named `MailboxOperator` entrypoint. The authorized Node runner passes credentials to Wrangler in memory. The local Miniflare runtime runs with a restricted environment and an empty secret allowlist.
 
 ```ts
 const mailbox = await openQaMailbox();

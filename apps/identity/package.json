@@ -29,6 +29,7 @@
     "@cloudflare/workers-types": "^4.20250426.0",
     "@types/node": "^22.15.0",
     "drizzle-kit": "^0.31.11",
+    "miniflare": "5.20261127.0-beta",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
     "vitest": "^3.2.4",

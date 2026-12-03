@@ -2,6 +2,8 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "compatibility_date": "2026-12-03",
   "send_metrics": false,
+  // The proxy needs only the private service binding.
+  "secrets": { "required": [] },
   "services": [{
     "binding": "QA_MAILBOX_OPERATOR",
     "service": "tampiloka-qa-mailbox-staging",
