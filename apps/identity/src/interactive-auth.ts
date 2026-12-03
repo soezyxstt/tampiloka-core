@@ -37,7 +37,13 @@ export function createInteractiveAuthPages(
     return new Response(String(html`<!doctype html>
       <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
       <title>${title} | Tampiloka</title></head><body><main><h1>${title}</h1>${body}</main></body></html>`), {
-      status, headers: { ...responseHeaders, "Content-Type": "text/html; charset=utf-8" },
+      status,
+      headers: {
+        ...responseHeaders,
+        "Content-Type": "text/html; charset=utf-8",
+        // Preserve Origin on form POSTs and keep signed paths and queries out of Referer.
+        "Referrer-Policy": "strict-origin",
+      },
     });
   }
 

@@ -112,13 +112,17 @@ it("issues a staging deploy token through signed pages and S256, and checks live
 
     const begin = await request("/api/auth/oauth2/authorize?" + parameters);
     const signIn = location(begin, "/sign-in");
-    expect((await request(signIn.href)).status).toBe(200);
+    const signInPage = await request(signIn.href);
+    expect(signInPage.status).toBe(200);
+    expect(signInPage.headers.get("referrer-policy")).toBe("strict-origin");
     const altered = new URL(signIn);
     altered.searchParams.set("redirect_uri", "https://elsewhere.test/oauth/callback");
     expect((await request(altered.href)).status).toBe(400);
     expect((await submit(signIn.href, credentials, { origin: "https://elsewhere.test" })).status).toBe(403);
+    expect((await submit(signIn.href, credentials, { origin: "null" })).status).toBe(403);
     const signedIn = await submit(signIn.href, credentials);
     expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get("referrer-policy")).toBe("no-referrer");
     const consent = location(signedIn, "/consent");
     const cookie = signedIn.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
     expect(Boolean(cookie)).toBe(true);
@@ -127,7 +131,10 @@ it("issues a staging deploy token through signed pages and S256, and checks live
     expect(consentPage.status).toBe(200);
     expect((await consentPage.text()).includes("Tampiloka CLI Staging")).toBe(true);
     expect(consentPage.headers.get("cache-control")).toBe("no-store");
+    expect(consentPage.headers.get("referrer-policy")).toBe("strict-origin");
+    expect((await submit(consent.href, { action: "allow" }, { cookie, origin: "null" })).status).toBe(403);
     const denied = await submit(consent.href, { action: "deny" }, { cookie });
+    expect(denied.headers.get("referrer-policy")).toBe("no-referrer");
     const deniedCallback = new URL(denied.headers.get("location") ?? issuer);
     expect(deniedCallback.searchParams.get("error")).toBe("access_denied");
     expect(deniedCallback.searchParams.get("state") === state).toBe(true);
