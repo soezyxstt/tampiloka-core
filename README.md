@@ -30,6 +30,15 @@ Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di
 
 Kedua client publik memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
 
+Staging juga mendaftarkan `tampiloka-deploy-cli` saat workflow provisioning
+berjalan. Klien publik ini memakai authorization code dengan S256, callback
+`http://127.0.0.1:<port>/oauth/callback`, dan scope `tampiloka:workspaces`.
+Core mengeluarkan access token hingga 15 menit tanpa refresh token. Endpoint
+registrasi landing memeriksa email terverifikasi, keanggotaan aktif dan peran
+owner/admin tingkat organisasi pada setiap permintaan. Kunci provisioning
+landing tetap diperlukan. Sediakan akun staging yang sudah memiliki akses
+tersebut. Gunakan halaman masuk dan consent pada origin Identity staging.
+
 WebView mengirim permintaan tanpa cookie ke endpoint token dan revocation OAuth, serta memakai access token Bearer untuk `/v1/me/workspaces` dan pengiriman masukan organisasi. Halaman login dan sesi berbasis cookie hanya menggunakan origin web tepercaya.
 
 `pnpm --filter @tampiloka/identity test --testNamePattern native` menjalankan alur otorisasi, callback, pertukaran kode, refresh, CORS, dan akses workspace dengan Better Auth serta database SQLite lokal. Pembukaan aplikasi dari browser sistem dan origin WebView pada perangkat perlu diuji dengan aplikasi yang terpasang.

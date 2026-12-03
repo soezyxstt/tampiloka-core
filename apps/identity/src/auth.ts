@@ -6,6 +6,8 @@ import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { isNativeOrigin, PORTAL_SCOPES } from "./portal.js";
 
+export const CLOUDFLARE_CLIENT_IP_HEADER = "cf-connecting-ip";
+
 export interface CreateIdentityAuthOptions {
   db: IdentityDb;
   secret: string;
@@ -14,6 +16,8 @@ export interface CreateIdentityAuthOptions {
   issuer?: string;
   loginPage?: string;
   consentPage?: string;
+  quiet?: boolean;
+  cloudflareIngress?: boolean;
   google?: {
     clientId: string;
     clientSecret: string;
@@ -41,7 +45,12 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
 
   return betterAuth({
     secret: options.secret,
+    ...(options.quiet && { logger: { disabled: true }, onAPIError: { throw: true } }),
     baseURL: options.baseURL,
+    ...(options.cloudflareIngress && {
+      advanced: { ipAddress: { ipAddressHeaders: [CLOUDFLARE_CLIENT_IP_HEADER] } },
+      rateLimit: { enabled: true },
+    }),
     trustedOrigins: (options.trustedOrigins ?? []).filter((origin) => !isNativeOrigin(origin)),
     emailAndPassword: {
       enabled: true,

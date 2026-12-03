@@ -15,7 +15,7 @@ export async function provisionPortal(db: IdentityDb, portal: PortalConfig): Pro
       updatedAt: createdAt,
     }).onConflictDoNothing({ target: oauthResource.identifier });
 
-    for (const { clientId, name, applicationType, redirectUri } of firstPartyClients(portal)) {
+    for (const { clientId, name, applicationType, redirectUri, grantTypes, scopes, skipConsent } of firstPartyClients(portal)) {
       await transaction.insert(oauthClient).values({
         id: crypto.randomUUID(),
         clientId,
@@ -23,11 +23,11 @@ export async function provisionPortal(db: IdentityDb, portal: PortalConfig): Pro
         applicationType,
         redirectUris: [redirectUri],
         responseTypes: ["code"],
-        grantTypes: ["authorization_code", "refresh_token"],
+        grantTypes,
         tokenEndpointAuthMethod: "none",
         requirePKCE: true,
-        skipConsent: true,
-        scopes: PORTAL_SCOPES,
+        skipConsent,
+        scopes,
         createdAt,
         updatedAt: createdAt,
       }).onConflictDoNothing({ target: oauthClient.clientId });
