@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { createInteractiveAuthPages, type InteractiveAuthOptions } from "./interactive-auth.js";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
 import { and, eq, inArray, isNull } from "drizzle-orm";
@@ -66,6 +67,7 @@ export interface CreateIdentityAppOptions {
   auth: IdentityAuth;
   issuer?: string;
   portal?: PortalConfig;
+  interactiveAuth?: InteractiveAuthOptions;
   workerVersion?: string;
   trustedOrigins?: string[];
   /**
@@ -153,6 +155,9 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   const requireVerifiedEmailForInvites =
     options.requireVerifiedEmailForInvites ?? true;
   const app = new Hono();
+  if (options.interactiveAuth) {
+    app.onError((_error, c) => c.json({ error: "INTERNAL_SERVER_ERROR" }, 500));
+  }
 
   const nativeCors = cors({
     origin: (origin) => isNativeOrigin(origin) ? origin : "",
@@ -226,6 +231,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     });
     return auth.handler(req);
   });
+
+  if (options.portal && options.interactiveAuth) {
+    app.route("/", createInteractiveAuthPages(auth, options.portal, db, options.interactiveAuth));
+  }
 
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)
   app.all("/api/auth/*", (c) => {

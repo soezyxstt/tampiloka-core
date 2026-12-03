@@ -4,7 +4,7 @@ import { createIdentityDb } from "./db/index.js";
 import { sweepNativeDeliveries } from "./native-delivery.js";
 import { nativeDeliveryOptions } from "./native-providers.js";
 import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
-import { getPortalConfig } from "./portal.js";
+import { getPortalConfig, STAGING_IDENTITY_ISSUER } from "./portal.js";
 
 type NativeProviderEnv = Parameters<typeof nativeDeliveryOptions>[0];
 
@@ -31,7 +31,9 @@ export default {
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN || !env.BETTER_AUTH_SECRET) {
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
     }
-    const portal = getPortalConfig(env.BETTER_AUTH_URL, env.PORTAL_REDIRECT_URI);
+    const portal = getPortalConfig(env.BETTER_AUTH_URL, env.PORTAL_REDIRECT_URI,
+      new URL(env.BETTER_AUTH_URL).origin === STAGING_IDENTITY_ISSUER);
+    const google = getEnabledGoogleProvider(env);
     const { db } = createIdentityDb({
       url: env.DATABASE_URL,
       authToken: env.DATABASE_AUTH_TOKEN,
@@ -46,13 +48,17 @@ export default {
       trustedOrigins,
       loginPage: env.LOGIN_PAGE_URL,
       consentPage: env.CONSENT_PAGE_URL,
-      google: getEnabledGoogleProvider(env),
+      google,
+      quiet: portal.deployCli,
     });
 
     const app = createIdentityApp({
       db,
       auth,
       portal,
+      interactiveAuth: portal.deployCli
+        ? { secret: env.BETTER_AUTH_SECRET, googleEnabled: Boolean(google), consentPage: env.CONSENT_PAGE_URL }
+        : undefined,
       workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
       clientLandingDomainSuffixes: env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),

@@ -2,6 +2,9 @@ import { sql } from "drizzle-orm";
 import type { IdentityDb } from "./db/index.js";
 
 export const PORTAL_CLIENT_ID = "tampiloka-app";
+export const STAGING_IDENTITY_ISSUER = "https://auth-staging.tampiloka.site";
+export const DEPLOY_CLI_CLIENT_ID = "tampiloka-deploy-cli";
+export const DEPLOY_CLI_REDIRECT_URI = "http://127.0.0.1/oauth/callback";
 export const NATIVE_CLIENT_ID = "tampiloka-app-native";
 export const NATIVE_REDIRECT_URI = "tampiloka://auth/callback";
 export const NATIVE_WEBVIEW_ORIGINS = [
@@ -23,7 +26,7 @@ export const PORTAL_SCOPES = [
   WORKSPACE_SCOPE,
 ];
 
-export function getPortalConfig(identityUrl: string, redirectUrl: string) {
+export function getPortalConfig(identityUrl: string, redirectUrl: string, deployCli = false) {
   const identity = new URL(identityUrl);
   const redirect = new URL(redirectUrl);
   for (const url of [identity, redirect]) {
@@ -38,16 +41,25 @@ export function getPortalConfig(identityUrl: string, redirectUrl: string) {
   if (identity.pathname !== "/" || redirect.pathname !== "/auth/callback") {
     throw new Error("Identity must use an origin and portal callback must use /auth/callback");
   }
-  return { issuer: identity.origin, redirectUri: redirect.href };
+  return { issuer: identity.origin, redirectUri: redirect.href, deployCli };
 }
 
 export type PortalConfig = ReturnType<typeof getPortalConfig>;
 
 export function firstPartyClients(portal: PortalConfig) {
-  return [
-    { clientId: PORTAL_CLIENT_ID, name: "Tampiloka Web Portal", applicationType: "web", redirectUri: portal.redirectUri },
-    { clientId: NATIVE_CLIENT_ID, name: "Tampiloka Native App", applicationType: "native", redirectUri: NATIVE_REDIRECT_URI },
+  const portalGrant = { scopes: PORTAL_SCOPES, grantTypes: ["authorization_code", "refresh_token"], skipConsent: true };
+  const clients = [
+    { clientId: PORTAL_CLIENT_ID, name: "Tampiloka Web Portal", applicationType: "web", redirectUri: portal.redirectUri, ...portalGrant },
+    { clientId: NATIVE_CLIENT_ID, name: "Tampiloka Native App", applicationType: "native", redirectUri: NATIVE_REDIRECT_URI, ...portalGrant },
   ];
+  if (portal.deployCli) {
+    clients.push({
+      clientId: DEPLOY_CLI_CLIENT_ID, name: "Tampiloka CLI Staging", applicationType: "native",
+      redirectUri: DEPLOY_CLI_REDIRECT_URI, scopes: [WORKSPACE_SCOPE],
+      grantTypes: ["authorization_code"], skipConsent: false,
+    });
+  }
+  return clients;
 }
 
 export async function isPortalReady(
@@ -55,10 +67,13 @@ export async function isPortalReady(
   portal: PortalConfig,
 ): Promise<boolean> {
   const registrations = firstPartyClients(portal);
-  const allowedClients = sql.join(registrations.map(({ clientId, applicationType, redirectUri }) => sql`(
+  const allowedClients = sql.join(registrations.map(({ clientId, applicationType, redirectUri, skipConsent, grantTypes, scopes }) => sql`(
     client.client_id = ${clientId}
       AND client.application_type = ${applicationType}
       AND client.redirect_uris = ${JSON.stringify([redirectUri])}
+      AND client.skip_consent = ${skipConsent ? 1 : 0}
+      AND client.grant_types = ${JSON.stringify(grantTypes)}
+      AND client.scopes = ${JSON.stringify(scopes)}
   )`), sql` OR `);
   const result = await db.get<{ ready: number }>(sql`
     SELECT (
@@ -73,10 +88,7 @@ export async function isPortalReady(
         AND client.client_secret IS NULL
         AND client.token_endpoint_auth_method = 'none'
         AND client.require_pkce = 1
-        AND client.skip_consent = 1
-        AND client.grant_types = '["authorization_code","refresh_token"]'
         AND client.response_types = '["code"]'
-        AND client.scopes = ${JSON.stringify(PORTAL_SCOPES)}
         AND resource.identifier = ${portal.issuer}
         AND resource.disabled = 0
         AND resource.allowed_scopes = ${JSON.stringify(PORTAL_SCOPES)}

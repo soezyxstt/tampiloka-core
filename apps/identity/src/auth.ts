@@ -14,6 +14,7 @@ export interface CreateIdentityAuthOptions {
   issuer?: string;
   loginPage?: string;
   consentPage?: string;
+  quiet?: boolean;
   google?: {
     clientId: string;
     clientSecret: string;
@@ -41,6 +42,7 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
 
   return betterAuth({
     secret: options.secret,
+    ...(options.quiet && { logger: { disabled: true }, onAPIError: { throw: true } }),
     baseURL: options.baseURL,
     trustedOrigins: (options.trustedOrigins ?? []).filter((origin) => !isNativeOrigin(origin)),
     emailAndPassword: {

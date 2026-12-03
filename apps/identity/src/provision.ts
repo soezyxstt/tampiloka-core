@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { provisionPortal } from "./db/provision.js";
-import { getPortalConfig } from "./portal.js";
+import { getPortalConfig, STAGING_IDENTITY_ISSUER } from "./portal.js";
 
 const { DATABASE_URL, DATABASE_AUTH_TOKEN, BETTER_AUTH_URL, PORTAL_REDIRECT_URI } = process.env;
 if (!DATABASE_URL || !BETTER_AUTH_URL || !PORTAL_REDIRECT_URI) {
@@ -12,7 +12,8 @@ if (!DATABASE_URL || !BETTER_AUTH_URL || !PORTAL_REDIRECT_URI) {
 }
 
 try {
-  const portal = getPortalConfig(BETTER_AUTH_URL, PORTAL_REDIRECT_URI);
+  const portal = getPortalConfig(BETTER_AUTH_URL, PORTAL_REDIRECT_URI,
+    new URL(BETTER_AUTH_URL).origin === STAGING_IDENTITY_ISSUER);
   if (DATABASE_URL.startsWith("file:")) {
     await mkdir(dirname(DATABASE_URL.slice("file:".length)), { recursive: true });
   }
@@ -20,7 +21,7 @@ try {
   try {
     await bootstrapIdentitySchema(client);
     await provisionPortal(db, portal);
-    console.log("Identity schema and first-party web and native registrations verified");
+    console.log("Identity schema and first-party client registrations verified");
   } finally {
     client.close();
   }
