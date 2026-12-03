@@ -21,10 +21,11 @@ function stagingAuthUrl(raw: string | undefined, path: string) {
       !url.username && !url.password && !url.hash) return url;
 }
 
-function isVerificationLink(url: URL | undefined) {
-  return !!url && url.searchParams.getAll("callbackURL").length === 1 &&
-    url.searchParams.get("callbackURL") === "/" &&
-    url.searchParams.getAll("token").length === 1 && !!url.searchParams.get("token");
+function hasVerificationQuery(url: URL) {
+  const query = url.searchParams;
+  if (query.getAll("token").length !== 1 || !query.get("token")) return false;
+  // The mailbox operator omits the callback to receive JSON from Better Auth.
+  return query.size === 1 || (query.size === 2 && query.get("callbackURL") === "/");
 }
 
 export function stagingQaEmailOptions(baseURL: string, mailbox?: QaMailbox) {
@@ -48,7 +49,7 @@ export function stagingQaEmailOptions(baseURL: string, mailbox?: QaMailbox) {
             });
           }
           if (ctx.body.callbackURL === undefined || ctx.body.callbackURL === "/") return;
-        } else if (isVerificationLink(requestUrl)) {
+        } else if (hasVerificationQuery(requestUrl)) {
           return;
         }
 
@@ -61,8 +62,10 @@ export function stagingQaEmailOptions(baseURL: string, mailbox?: QaMailbox) {
       expiresIn: 600,
       autoSignInAfterVerification: false,
       async sendVerificationEmail({ user, url }: { user: { email: string }; url: string }, request?: Request) {
+        const generatedLink = stagingAuthUrl(url, verifyPath);
         if (!recipients.has(user.email) || !stagingAuthUrl(request?.url, sendPath) ||
-            !isVerificationLink(stagingAuthUrl(url, verifyPath))) {
+            !generatedLink || !hasVerificationQuery(generatedLink) ||
+            generatedLink.searchParams.get("callbackURL") !== "/") {
           throw new APIError("FORBIDDEN", { message: "Invalid QA verification delivery" });
         }
 

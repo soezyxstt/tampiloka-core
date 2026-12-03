@@ -7,7 +7,21 @@ import { expect, it, vi } from "vitest";
 import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { STAGING_IDENTITY_ISSUER } from "./portal.js";
+import { stagingQaEmailOptions } from "./qa-email.js";
 import worker, { type WorkerEnv } from "./worker.js";
+
+it("requires the root callback on links sent to the QA mailbox", async () => {
+  const mailboxFetch = vi.fn();
+  const { emailVerification } = stagingQaEmailOptions(STAGING_IDENTITY_ISSUER, { fetch: mailboxFetch });
+  const sendRequest = new Request(STAGING_IDENTITY_ISSUER + "/api/auth/send-verification-email", { method: "POST" });
+  const verification = new URL("/api/auth/verify-email", STAGING_IDENTITY_ISSUER);
+  verification.searchParams.set("token", "test");
+  const user = { email: "qa-owner@tampiloka.invalid" };
+
+  await expect(emailVerification!.sendVerificationEmail({ user, url: verification.href }, sendRequest))
+    .rejects.toMatchObject({ status: "FORBIDDEN" });
+  expect(mailboxFetch).not.toHaveBeenCalled();
+});
 
 it("verifies only allowlisted staging accounts and keeps their password-based sessions", async () => {
   const issuer = STAGING_IDENTITY_ISSUER;
@@ -46,7 +60,9 @@ it("verifies only allowlisted staging accounts and keeps their password-based se
       headers.set("origin", settings.BETTER_AUTH_URL);
       headers.set("content-type", "application/json");
     }
-    const req = new Request(url, { headers, ...(body && { method: "POST", body: JSON.stringify(body) }) });
+    const req = new Request(url, {
+      headers, redirect: "error", ...(body && { method: "POST", body: JSON.stringify(body) }),
+    });
     Object.defineProperty(req, "cf", { value: { colo: "SJC" } });
     return worker.fetch(req, settings);
   };
@@ -103,23 +119,60 @@ it("verifies only allowlisted staging accounts and keeps their password-based se
       const sent = await resend(email);
       expect(sent.status).toBe(200);
       expect(await sent.json()).toEqual({ status: true });
-      const verification = new URL(deliveries.get(email) ?? issuer);
-      expect(verification.origin + verification.pathname).toBe(issuer + "/api/auth/verify-email");
-      expect(verification.searchParams.get("callbackURL") === "/").toBe(true);
-      const { email: signedEmail, iat, exp } = decodeJwt(verification.searchParams.get("token")!);
+      const generatedLink = new URL(deliveries.get(email) ?? issuer);
+      const verificationEndpoint = issuer + "/api/auth/verify-email";
+      expect(generatedLink.origin + generatedLink.pathname).toBe(verificationEndpoint);
+      expect(generatedLink.searchParams.getAll("callbackURL")).toEqual(["/"]);
+      expect(generatedLink.searchParams.getAll("token").length).toBe(1);
+      const token = generatedLink.searchParams.get("token")!;
+      const { email: signedEmail, iat, exp } = decodeJwt(token);
       expect(signedEmail).toBe(email);
       expect(exp! - iat!).toBe(600);
 
+      // The sandbox operator reconstructs the verification URL with only the original token.
+      const verification = new URL(verificationEndpoint);
+      verification.searchParams.set("token", token);
+
       if (role === "owner") {
-        const changedCallback = new URL(verification);
-        changedCallback.searchParams.set("callbackURL", studio + "/auth/callback");
-        expect((await request(changedCallback)).status).toBe(400);
-        changedCallback.hostname = "untrusted.test";
-        expect((await request(changedCallback)).status).toBe(403);
+        for (const callbackURL of [studio + "/auth/callback", "//elsewhere.test", ""]) {
+          const changedCallback = new URL(verification);
+          changedCallback.searchParams.set("callbackURL", callbackURL);
+          const denied = await request(changedCallback);
+          expect(denied.status).toBe(400);
+          expect(denied.headers.has("location")).toBe(false);
+        }
+
+        const duplicateCallback = new URL(generatedLink);
+        duplicateCallback.searchParams.append("callbackURL", "/");
+        expect((await request(duplicateCallback)).status).toBe(400);
+
+        const duplicateToken = new URL(verification);
+        duplicateToken.searchParams.append("token", token);
+        expect((await request(duplicateToken)).status).toBe(400);
+
+        const unknownParam = new URL(verification);
+        unknownParam.searchParams.set("callbackUrl", "/");
+        expect((await request(unknownParam)).status).toBe(400);
+
+        const emptyToken = new URL(verification);
+        emptyToken.searchParams.set("token", "");
+        expect((await request(emptyToken)).status).toBe(400);
+
+        const wrongOrigin = new URL(verification);
+        wrongOrigin.hostname = "untrusted.test";
+        expect((await request(wrongOrigin)).status).toBe(403);
+
+        const invalidToken = new URL(verification);
+        invalidToken.searchParams.set("token", "invalid");
+        const invalidResponse = await request(invalidToken);
+        expect(invalidResponse.status).toBe(401);
+        expect((await invalidResponse.json()).code).toBe("INVALID_TOKEN");
+
         vi.setSystemTime(new Date((exp! + 1) * 1000));
         try {
           const expired = await request(verification);
-          expect(expired.headers.get("location") === "/?error=TOKEN_EXPIRED").toBe(true);
+          expect(expired.status).toBe(401);
+          expect((await expired.json()).code).toBe("TOKEN_EXPIRED");
         } finally {
           vi.useRealTimers();
         }
@@ -127,8 +180,9 @@ it("verifies only allowlisted staging accounts and keeps their password-based se
       }
 
       const verified = await request(verification);
-      expect(verified.status).toBe(302);
-      expect(verified.headers.get("location") === "/").toBe(true);
+      expect(verified.status).toBe(200);
+      expect(await verified.json()).toMatchObject({ status: true });
+      expect(verified.headers.has("location")).toBe(false);
       expect(verified.headers.get("cache-control")).toBe("no-store");
       expect(verified.headers.get("referrer-policy")).toBe("no-referrer");
       expect(verified.headers.has("set-cookie")).toBe(false);
