@@ -5,6 +5,7 @@ import { oauthProvider } from "@better-auth/oauth-provider";
 import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { isNativeOrigin, PORTAL_SCOPES } from "./portal.js";
+import { stagingQaEmailOptions, type QaMailbox } from "./qa-email.js";
 
 export const CLOUDFLARE_CLIENT_IP_HEADER = "cf-connecting-ip";
 
@@ -18,6 +19,7 @@ export interface CreateIdentityAuthOptions {
   consentPage?: string;
   quiet?: boolean;
   cloudflareIngress?: boolean;
+  qaMailbox?: QaMailbox;
   google?: {
     clientId: string;
     clientSecret: string;
@@ -47,6 +49,7 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
     secret: options.secret,
     ...(options.quiet && { logger: { disabled: true }, onAPIError: { throw: true } }),
     baseURL: options.baseURL,
+    ...stagingQaEmailOptions(options.baseURL, options.qaMailbox),
     ...(options.cloudflareIngress && {
       advanced: { ipAddress: { ipAddressHeaders: [CLOUDFLARE_CLIENT_IP_HEADER] } },
       rateLimit: { enabled: true },

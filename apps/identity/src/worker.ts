@@ -5,6 +5,7 @@ import { sweepNativeDeliveries } from "./native-delivery.js";
 import { nativeDeliveryOptions } from "./native-providers.js";
 import { purgeExpiredFeedbackScreenshots } from "./feedback-retention.js";
 import { getPortalConfig, STAGING_IDENTITY_ISSUER } from "./portal.js";
+import type { QaMailbox } from "./qa-email.js";
 
 type NativeProviderEnv = Parameters<typeof nativeDeliveryOptions>[0];
 
@@ -22,6 +23,7 @@ export interface WorkerEnv extends NativeProviderEnv {
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_SIGN_IN_ENABLED?: string;
+  QA_MAILBOX?: QaMailbox;
   WORKER_VERSION?: { id: string };
   INTROSPECTION_API_KEY?: string;
 }
@@ -54,6 +56,7 @@ export default {
       loginPage: env.LOGIN_PAGE_URL,
       consentPage: env.CONSENT_PAGE_URL,
       google,
+      qaMailbox: env.QA_MAILBOX,
       quiet: portal.deployCli,
       cloudflareIngress: portal.deployCli,
     });
