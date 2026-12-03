@@ -224,6 +224,9 @@ importers:
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11
+      miniflare:
+        specifier: 5.20261127.0-beta
+        version: 5.20261127.0-beta(@types/node@22.20.7)
       tsx:
         specifier: ^4.19.4
         version: 4.23.15
