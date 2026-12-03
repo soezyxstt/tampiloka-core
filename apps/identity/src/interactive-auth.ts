@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { html } from "hono/html";
-import type { IdentityAuth } from "./auth.js";
+import { CLOUDFLARE_CLIENT_IP_HEADER, type IdentityAuth } from "./auth.js";
 import type { IdentityDb } from "./db/index.js";
 import { oauthClient } from "./db/schema.js";
 import type { PortalConfig } from "./portal.js";
@@ -20,13 +20,14 @@ export interface InteractiveAuthOptions {
   secret: string;
   googleEnabled: boolean;
   consentPage?: string;
+  clientIp?: string | null;
 }
 
 export function createInteractiveAuthPages(
   auth: IdentityAuth,
   portal: PortalConfig,
   db: IdentityDb,
-  { secret, googleEnabled, consentPage = "/consent" }: InteractiveAuthOptions,
+  { secret, googleEnabled, consentPage = "/consent", clientIp }: InteractiveAuthOptions,
 ) {
   const app = new Hono();
   const portalStart = new URL("/auth/start", portal.redirectUri).href;
@@ -131,9 +132,16 @@ export function createInteractiveAuthPages(
       });
       const cookie = c.req.header("cookie");
       if (cookie) headers.set("Cookie", cookie);
+      if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
       const result = await auth.handler(new Request(portal.issuer + "/api/auth" + endpoint, {
         method: "POST", headers, body: JSON.stringify({ ...input, oauth_query: query.toString() }),
       }));
+      if (result.status === 429) {
+        const response = login ? signIn(429) : rejected(429);
+        const retryAfter = result.headers.get("Retry-After") ?? result.headers.get("X-Retry-After");
+        if (retryAfter) response.headers.set("Retry-After", retryAfter);
+        return response;
+      }
       if (!result.ok) return login ? signIn(401) : rejected(400);
       const { url: next } = await result.json() as { url?: unknown };
       const location = typeof next === "string" ? continuation(next, query, google) : null;

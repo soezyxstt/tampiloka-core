@@ -1,4 +1,4 @@
-import { createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
+import { CLOUDFLARE_CLIENT_IP_HEADER, createIdentityAuth, getEnabledGoogleProvider } from "./auth.js";
 import { createIdentityApp } from "./app.js";
 import { createIdentityDb } from "./db/index.js";
 import { sweepNativeDeliveries } from "./native-delivery.js";
@@ -33,6 +33,11 @@ export default {
     }
     const portal = getPortalConfig(env.BETTER_AUTH_URL, env.PORTAL_REDIRECT_URI,
       new URL(env.BETTER_AUTH_URL).origin === STAGING_IDENTITY_ISSUER);
+    // Cloudflare sets the connecting IP on direct ingress. Same-zone Worker
+    // subrequests can change that value through their x-real-ip header.
+    const clientIp = "cf" in request && request.cf && !request.headers.has("cf-worker")
+      ? request.headers.get(CLOUDFLARE_CLIENT_IP_HEADER)
+      : null;
     const google = getEnabledGoogleProvider(env);
     const { db } = createIdentityDb({
       url: env.DATABASE_URL,
@@ -50,6 +55,7 @@ export default {
       consentPage: env.CONSENT_PAGE_URL,
       google,
       quiet: portal.deployCli,
+      cloudflareIngress: portal.deployCli,
     });
 
     const app = createIdentityApp({
@@ -57,7 +63,10 @@ export default {
       auth,
       portal,
       interactiveAuth: portal.deployCli
-        ? { secret: env.BETTER_AUTH_SECRET, googleEnabled: Boolean(google), consentPage: env.CONSENT_PAGE_URL }
+        ? {
+          secret: env.BETTER_AUTH_SECRET, googleEnabled: Boolean(google),
+          consentPage: env.CONSENT_PAGE_URL, clientIp,
+        }
         : undefined,
       workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
@@ -67,6 +76,11 @@ export default {
       nativeDelivery: nativeDeliveryOptions(env),
     });
 
+    if (portal.deployCli && !clientIp && request.headers.has(CLOUDFLARE_CLIENT_IP_HEADER)) {
+      const headers = new Headers(request.headers);
+      headers.delete(CLOUDFLARE_CLIENT_IP_HEADER);
+      return app.fetch(new Request(request, { headers }));
+    }
     return app.fetch(request);
   },
   async scheduled(controller: { cron: string }, env: WorkerEnv) {

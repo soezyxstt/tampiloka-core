@@ -11,7 +11,8 @@ import { bootstrapIdentitySchema } from "./db/bootstrap.js";
 import { createIdentityDb } from "./db/index.js";
 import { provisionPortal } from "./db/provision.js";
 import { oauthClient, roleAssignments, user } from "./db/schema.js";
-import { DEPLOY_CLI_CLIENT_ID, getPortalConfig, WORKSPACE_SCOPE } from "./portal.js";
+import { DEPLOY_CLI_CLIENT_ID, getPortalConfig, STAGING_IDENTITY_ISSUER, WORKSPACE_SCOPE } from "./portal.js";
+import worker, { type WorkerEnv } from "./worker.js";
 
 it("issues a staging deploy token through signed pages and S256, and checks live organization access", async () => {
   const issuer = "https://identity.test";
@@ -52,7 +53,7 @@ it("issues a staging deploy token through signed pages and S256, and checks live
   const location = (response: Response, path: string) => {
     const next = new URL(response.headers.get("location") || issuer);
     expect(next.origin + next.pathname, "redirect destination").toBe(studio + "/auth" + path);
-    // The staging web Worker forwards these routes to Identity.
+    // The staging web Worker redirects the browser to Identity.
     return new URL(path + next.search, issuer);
   };
 
@@ -66,15 +67,43 @@ it("issues a staging deploy token through signed pages and S256, and checks live
     expect((await request("/ready")).status).toBe(200);
     expect((await request("/sign-in")).headers.get("location")).toBe("https://app.test/auth/start");
 
-    for (const invalid of [
-      { redirect_uri: redirectUri.replace("127.0.0.1", "localhost") },
-      { redirect_uri: redirectUri + "/other" },
-      { scope: WORKSPACE_SCOPE + " offline_access" },
-      { code_challenge_method: "plain" },
+    const providerErrorPage = issuer + "/api/auth/error";
+    for (const { name, invalid, destination, error } of [
+      {
+        name: "different callback host",
+        invalid: { redirect_uri: redirectUri.replace("127.0.0.1", "localhost") },
+        destination: providerErrorPage,
+        error: "invalid_redirect",
+      },
+      {
+        name: "different callback path",
+        invalid: { redirect_uri: redirectUri + "/other" },
+        destination: providerErrorPage,
+        error: "invalid_redirect",
+      },
+      {
+        name: "extra scope",
+        invalid: { scope: WORKSPACE_SCOPE + " offline_access" },
+        destination: redirectUri,
+        error: "invalid_scope",
+      },
+      {
+        name: "plain PKCE",
+        invalid: { code_challenge_method: "plain" },
+        destination: redirectUri,
+        error: "invalid_request",
+      },
     ]) {
       const params = new URLSearchParams({ ...Object.fromEntries(parameters), ...invalid });
       const response = await request("/api/auth/oauth2/authorize?" + params);
-      expect(Boolean(response.headers.get("location")?.startsWith(issuer + "/sign-in?"))).toBe(false);
+      expect(response.status, name).toBe(302);
+      const next = new URL(response.headers.get("location") ?? issuer);
+      expect(next.origin + next.pathname, name).toBe(destination);
+      expect(next.searchParams.get("error"), name).toBe(error);
+      expect(next.searchParams.has("code"), name).toBe(false);
+      if (destination === redirectUri) {
+        expect(next.searchParams.get("state") === state, name).toBe(true);
+      }
     }
     expect((await request("/api/auth/sign-up/email", {
       method: "POST", headers: { origin: issuer, "Content-Type": "application/json" },
@@ -140,6 +169,80 @@ it("issues a staging deploy token through signed pages and S256, and checks live
     expect((await inspect()).status).toBe(200);
     await db.update(roleAssignments).set({ revokedAt: new Date().toISOString() }).where(eq(roleAssignments.userId, sub!));
     expect((await inspect()).status).toBe(403);
+  } finally {
+    client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("rate limits the staging sign-in form by the trusted Cloudflare client IP", async () => {
+  const issuer = STAGING_IDENTITY_ISSUER;
+  const directory = mkdtempSync(join(tmpdir(), "tampiloka-cli-rate-limit-"));
+  const env: WorkerEnv = {
+    DATABASE_URL: `file:${join(directory, "identity.db")}`,
+    DATABASE_AUTH_TOKEN: "local-test",
+    BETTER_AUTH_SECRET: randomBytes(32).toString("base64url"),
+    BETTER_AUTH_URL: issuer,
+    PORTAL_REDIRECT_URI: "https://app.test/auth/callback",
+  };
+  const { db, client } = createIdentityDb({ url: env.DATABASE_URL });
+
+  try {
+    await bootstrapIdentitySchema(client);
+    await provisionPortal(db, getPortalConfig(issuer, env.PORTAL_REDIRECT_URI, true));
+    const params = new URLSearchParams({
+      response_type: "code", client_id: DEPLOY_CLI_CLIENT_ID,
+      redirect_uri: "http://127.0.0.1:45219/oauth/callback", scope: WORKSPACE_SCOPE,
+      resource: issuer, state: randomBytes(32).toString("base64url"),
+      code_challenge: randomBytes(32).toString("base64url"), code_challenge_method: "S256",
+    });
+    const begin = await worker.fetch(new Request(issuer + "/api/auth/oauth2/authorize?" + params), env);
+    expect(begin.status).toBe(302);
+    const form = new URL(begin.headers.get("location") ?? "/", issuer);
+    expect(form.pathname).toBe("/sign-in");
+
+    const credentials = { email: "missing@cli.test", password: "invalid-test-password" };
+    const submit = (ip: string, forwarded: string, ingress: "edge" | "worker" | "untrusted" = "edge") => {
+      const request = new Request(form, {
+        method: "POST",
+        headers: {
+          origin: issuer,
+          "cf-connecting-ip": ip,
+          "x-forwarded-for": forwarded,
+          "x-real-ip": forwarded,
+          ...(ingress === "worker" && { "cf-worker": "tampiloka.site" }),
+        },
+        body: new URLSearchParams(credentials),
+      });
+      if (ingress !== "untrusted") Object.defineProperty(request, "cf", { value: { colo: "SJC" } });
+      return worker.fetch(request, env);
+    };
+    const expectLimited = (response: Response) => {
+      expect(response.status).toBe(429);
+      expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    };
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      expect((await submit("203.0.113.10", `198.51.100.${attempt}`)).status).toBe(401);
+    }
+    expectLimited(await submit("203.0.113.10", "198.51.100.4"));
+    expect((await submit("203.0.113.11", "198.51.100.4")).status).toBe(401);
+
+    // Neither plain requests nor Worker subrequests can supply the client IP.
+    expect((await submit("203.0.113.10", "198.51.100.5", "untrusted")).status).toBe(401);
+    expect((await submit("203.0.113.10", "198.51.100.6", "worker")).status).toBe(401);
+    expect((await submit("203.0.113.12", "198.51.100.7", "untrusted")).status).toBe(401);
+    expectLimited(await submit("203.0.113.13", "198.51.100.8", "worker"));
+
+    const direct = new Request(issuer + "/api/auth/sign-in/email", {
+      method: "POST",
+      headers: {
+        origin: issuer, "Content-Type": "application/json", "cf-connecting-ip": "203.0.113.11",
+      },
+      body: JSON.stringify(credentials),
+    });
+    expect((await worker.fetch(direct, env)).status).toBe(429);
   } finally {
     client.close();
     rmSync(directory, { recursive: true, force: true });
