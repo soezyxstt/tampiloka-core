@@ -71,6 +71,7 @@ const app = createIdentityApp({
   auth,
   issuer,
   portal,
+  loginPage: process.env.LOGIN_PAGE_URL,
   trustedOrigins,
   clientLandingDomainSuffixes: process.env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),
   clientLandingProvisioningKey: process.env.CLIENT_LANDING_PROVISIONING_KEY,

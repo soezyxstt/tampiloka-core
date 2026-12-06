@@ -1,6 +1,6 @@
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { eq } from "drizzle-orm";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { html } from "hono/html";
 import { CLOUDFLARE_CLIENT_IP_HEADER, type IdentityAuth } from "./auth.js";
@@ -21,17 +21,55 @@ export interface InteractiveAuthOptions {
   googleEnabled: boolean;
   consentPage?: string;
   clientIp?: string | null;
+  /**
+   * Sign-in destination used by the password-reset pages when the
+   * staging-only interactive sign-in pages are not mounted (production).
+   * Falls back to the Portal `/auth/start` URL derived from the portal
+   * redirect URI when not configured.
+   */
+  loginPage?: string;
+  /**
+   * Mount the staging-only `/sign-in` and `/consent` pages. Defaults to
+   * `portal.deployCli` for callers that pass interactive auth explicitly.
+   * `/forgot-password` and `/reset-password` are mounted regardless, so
+   * transactional reset links work in production as well as staging.
+   */
+  includeSignInAndConsent?: boolean;
 }
 
-export function createInteractiveAuthPages(
+export interface PasswordResetPagesOptions {
+  clientIp?: string | null;
+  loginPage?: string;
+}
+
+interface IdentityPagesOptions {
+  secret?: string;
+  googleEnabled?: boolean;
+  consentPage?: string;
+  clientIp?: string | null;
+  loginPage?: string;
+  includeSignInAndConsent?: boolean;
+}
+
+function createIdentityPages(
   auth: IdentityAuth,
   portal: PortalConfig,
-  db: IdentityDb,
-  { secret, googleEnabled, consentPage = "/consent", clientIp }: InteractiveAuthOptions,
+  db: IdentityDb | null,
+  { secret = "", googleEnabled = false, consentPage = "/consent", clientIp, loginPage, includeSignInAndConsent }: IdentityPagesOptions,
 ) {
+  const includeSignInAndConsentPages = includeSignInAndConsent ?? portal.deployCli;
   const app = new Hono();
   const portalStart = new URL("/auth/start", portal.redirectUri).href;
   const consentDestination = new URL(consentPage, portal.issuer).href;
+
+  // Staging (deployCli): return to the same-origin interactive sign-in page,
+  // preserving the signed OAuth query so the CLI flow can continue.
+  // Production: `/sign-in` is intentionally not mounted on the Identity host,
+  // so link to the configured portal login page instead — or to the Portal
+  // `/auth/start` URL when no login page is configured — never to a 404.
+  function backToSignIn(queryString = "") {
+    return includeSignInAndConsentPages ? `/sign-in${queryString}` : (loginPage ?? portalStart);
+  }
 
   function page(title: string, body: ReturnType<typeof html>, status = 200) {
     return new Response(String(html`<!doctype html>
@@ -66,13 +104,13 @@ export function createInteractiveAuthPages(
         <p><label>Email <input name="email" type="email" autocomplete="email" required></label></p>
         <button>Kirim tautan atur ulang</button>
       </form>
-      <p><a href="/sign-in${queryString}">Kembali masuk</a></p>`, status);
+      <p><a href="${backToSignIn(queryString)}">Kembali masuk</a></p>`, status);
   }
 
   function forgotPasswordSent(queryString = "") {
     return page("Periksa email Anda", html`
       <p>Jika email tersebut terdaftar, tautan atur ulang kata sandi telah kami kirim. Periksa kotak masuk Anda.</p>
-      <p><a href="/sign-in${queryString}">Kembali masuk</a></p>`);
+      <p><a href="${backToSignIn(queryString)}">Kembali masuk</a></p>`);
   }
 
   function resetPassword(token: string, message?: string, status = 200) {
@@ -138,9 +176,12 @@ export function createInteractiveAuthPages(
     return next.href === callback.href ? new URL(raw, portal.issuer).href : null;
   }
 
-  app.post("/sign-in", bodyLimit({ maxSize: 8192 }));
-  app.post("/consent", bodyLimit({ maxSize: 8192 }));
-  app.on(["GET", "POST"], ["/sign-in", "/consent"], async (c) => {
+  // Staging-only interactive pages: mounted only for the deploy-CLI portal
+  // (see includeSignInAndConsentPages above). Production Identity hosts
+  // intentionally do not serve these; the password-reset pages below are
+  // mounted in both configurations.
+  async function signInOrConsent(c: Context) {
+    if (!db) return rejected(404);
     const url = new URL(c.req.url);
     const login = url.pathname === "/sign-in";
     const post = c.req.method === "POST";
@@ -198,7 +239,13 @@ export function createInteractiveAuthPages(
     } catch {
       return rejected(400);
     }
-  });
+  }
+
+  if (includeSignInAndConsentPages && db && secret) {
+    app.post("/sign-in", bodyLimit({ maxSize: 8192 }));
+    app.post("/consent", bodyLimit({ maxSize: 8192 }));
+    app.on(["GET", "POST"], ["/sign-in", "/consent"], signInOrConsent);
+  }
 
   app.post("/forgot-password", bodyLimit({ maxSize: 8192 }));
   app.on(["GET", "POST"], "/forgot-password", async (c) => {
@@ -273,4 +320,29 @@ export function createInteractiveAuthPages(
     }
   });
   return app;
+}
+
+export function createInteractiveAuthPages(
+  auth: IdentityAuth,
+  portal: PortalConfig,
+  db: IdentityDb,
+  options: InteractiveAuthOptions,
+) {
+  return createIdentityPages(auth, portal, db, options);
+}
+
+/**
+ * Mounts only `/forgot-password` and `/reset-password` (no staging-only
+ * `/sign-in` or `/consent`). Used when a portal is configured without
+ * interactive auth options, e.g. production Identity hosts where reset
+ * links from transactional email must still resolve.
+ */
+export function createPasswordResetPages(
+  auth: IdentityAuth,
+  portal: PortalConfig,
+  options: PasswordResetPagesOptions = {},
+) {
+  return createIdentityPages(auth, portal, null, {
+    ...options, includeSignInAndConsent: false,
+  });
 }

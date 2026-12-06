@@ -122,6 +122,19 @@ jobs:
             jq -e --arg issuer "$BETTER_AUTH_URL" '.issuer == $issuer and (.code_challenge_methods_supported | index("S256") != null)' > /dev/null
           curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/jwks.json" |
             jq -e '.keys | any(.kid != null and .kty != null)' > /dev/null
+          # Password-reset pages must be served on the production Identity
+          # host (transactional reset emails link to /reset-password here).
+          # The reset check carries a dummy token: a bare /reset-password
+          # without a token intentionally responds 400 (invalid link), while
+          # a token-bearing request renders the HTTP 200 reset form.
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/forgot-password" |
+            grep -q 'name="email"'
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/reset-password?token=smoke-check" |
+            grep -q 'name="newPassword"'
+          # Bare /reset-password (no token) is intentionally 400, not 404:
+          # proves the route is mounted even though no form is rendered.
+          test "$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            "$BETTER_AUTH_URL/reset-password")" = "400"
       - name: Roll back the previous production Worker after an incomplete release
         if: ${{ always() && steps.deploy.outputs.version != '' && steps.smoke.outcome != 'success' }}
         env:
