@@ -24,6 +24,8 @@ export interface WorkerEnv extends NativeProviderEnv {
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_SIGN_IN_ENABLED?: string;
   QA_MAILBOX?: QaMailbox;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
   WORKER_VERSION?: { id: string };
   INTROSPECTION_API_KEY?: string;
 }
@@ -57,6 +59,8 @@ export default {
       consentPage: env.CONSENT_PAGE_URL,
       google,
       qaMailbox: env.QA_MAILBOX,
+      resendApiKey: env.RESEND_API_KEY,
+      emailFrom: env.EMAIL_FROM,
       quiet: portal.deployCli,
       cloudflareIngress: portal.deployCli,
     });
@@ -65,12 +69,18 @@ export default {
       db,
       auth,
       portal,
-      interactiveAuth: portal.deployCli
-        ? {
-          secret: env.BETTER_AUTH_SECRET, googleEnabled: Boolean(google),
-          consentPage: env.CONSENT_PAGE_URL, clientIp,
-        }
-        : undefined,
+      // Always mount the password-reset pages whenever a portal is
+      // configured (here: always, via getPortalConfig above) so reset links
+      // to `${BETTER_AUTH_URL}/reset-password` resolve in production too.
+      // The staging-only /sign-in and /consent pages inside interactiveAuth
+      // remain gated on portal.deployCli.
+      interactiveAuth: {
+        secret: env.BETTER_AUTH_SECRET, googleEnabled: Boolean(google),
+        consentPage: env.CONSENT_PAGE_URL,
+        loginPage: env.LOGIN_PAGE_URL,
+        includeSignInAndConsent: portal.deployCli,
+        clientIp,
+      },
       workerVersion: env.WORKER_VERSION?.id,
       trustedOrigins,
       clientLandingDomainSuffixes: env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),

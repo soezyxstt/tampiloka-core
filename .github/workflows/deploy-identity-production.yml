@@ -1,0 +1,143 @@
+name: Deploy Identity production
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_production:
+        description: "Konfirmasi deploy production ke auth.tampiloka.site"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identity-production
+  cancel-in-progress: false
+
+env:
+  BETTER_AUTH_URL: https://auth.tampiloka.site
+  PORTAL_REDIRECT_URI: https://app.tampiloka.site/auth/callback
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - name: Require main branch and explicit production confirmation
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "Production deploys must run from refs/heads/main" >&2
+            exit 1
+          fi
+          if [ "${{ inputs.confirm_production }}" != "true" ]; then
+            echo "confirm_production must be true to deploy production" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - name: Verify Worker bundle
+        run: pnpm --filter @tampiloka/identity exec wrangler versions upload --dry-run
+      - name: Apply production schema and register the portal
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @tampiloka/identity run provision
+      - name: Deploy production Worker
+        id: deploy
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          INTROSPECTION_API_KEY: ${{ secrets.INTROSPECTION_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ vars.EMAIL_FROM }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_SIGN_IN_ENABLED: ${{ vars.GOOGLE_SIGN_IN_ENABLED || 'false' }}
+          CLIENT_LANDING_DOMAIN_SUFFIXES: ${{ vars.CLIENT_LANDING_DOMAIN_SUFFIXES }}
+          CLIENT_LANDING_PROVISIONING_KEY: ${{ secrets.CLIENT_LANDING_PROVISIONING_KEY }}
+        run: |
+          set -euo pipefail
+          export WRANGLER_OUTPUT_FILE_PATH="$(mktemp)"
+          trap 'rm -f -- "$WRANGLER_OUTPUT_FILE_PATH"' EXIT
+          node --input-type=module <<'NODE' | pnpm --filter @tampiloka/identity exec wrangler deploy --secrets-file /dev/stdin --var "GOOGLE_SIGN_IN_ENABLED:$GOOGLE_SIGN_IN_ENABLED"
+          const required = ["DATABASE_URL", "DATABASE_AUTH_TOKEN", "BETTER_AUTH_SECRET", "INTROSPECTION_API_KEY"];
+          for (const key of required) {
+            if (!process.env[key]?.trim()) throw new Error(`Missing production setting ${key}`);
+          }
+          const keys = [...required];
+          const resendKey = process.env.RESEND_API_KEY?.trim();
+          const emailFrom = process.env.EMAIL_FROM?.trim();
+          if (Boolean(resendKey) !== Boolean(emailFrom)) {
+            throw new Error("Configure RESEND_API_KEY and EMAIL_FROM together for production email");
+          }
+          if (resendKey) keys.push("RESEND_API_KEY", "EMAIL_FROM");
+          if (process.env.GOOGLE_SIGN_IN_ENABLED === "true") keys.push("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET");
+          const landingEnabled = Boolean(process.env.CLIENT_LANDING_DOMAIN_SUFFIXES);
+          const landingKey = process.env.CLIENT_LANDING_PROVISIONING_KEY;
+          if (landingEnabled !== Boolean(landingKey)) {
+            throw new Error("Configure both production landing settings together");
+          }
+          if (landingEnabled) {
+            if (landingKey.length < 32) throw new Error("Production landing provisioning key must have at least 32 characters");
+            keys.push("CLIENT_LANDING_DOMAIN_SUFFIXES", "CLIENT_LANDING_PROVISIONING_KEY");
+          }
+          process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
+          NODE
+          version="$(jq -ser 'map(select(.type == "deploy")) | last | .version_id | select(test("^[0-9a-f-]{36}$"))' "$WRANGLER_OUTPUT_FILE_PATH")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Verify public readiness and issuer
+        id: smoke
+        env:
+          DEPLOYED_VERSION: ${{ steps.deploy.outputs.version }}
+        run: |
+          set -euo pipefail
+          ready=false
+          for attempt in 1 2 3 4 5; do
+            if headers="$(curl --fail --silent --show-error --max-time 15 --dump-header - --output /dev/null "$BETTER_AUTH_URL/ready")" &&
+              awk -v expected="$DEPLOYED_VERSION" 'tolower($1) == "x-tampiloka-worker-version:" && $2 == expected { found=1 } END { exit !found }' <<< "${headers//$'\r'/}"; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          "$ready"
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/openid-configuration" |
+            jq -e --arg issuer "$BETTER_AUTH_URL" '.issuer == $issuer and (.code_challenge_methods_supported | index("S256") != null)' > /dev/null
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/.well-known/jwks.json" |
+            jq -e '.keys | any(.kid != null and .kty != null)' > /dev/null
+          # Password-reset pages must be served on the production Identity
+          # host (transactional reset emails link to /reset-password here).
+          # The reset check carries a dummy token: a bare /reset-password
+          # without a token intentionally responds 400 (invalid link), while
+          # a token-bearing request renders the HTTP 200 reset form.
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/forgot-password" |
+            grep -q 'name="email"'
+          curl --fail --silent --show-error --max-time 15 "$BETTER_AUTH_URL/reset-password?token=smoke-check" |
+            grep -q 'name="newPassword"'
+          # Bare /reset-password (no token) is intentionally 400, not 404:
+          # proves the route is mounted even though no form is rendered.
+          test "$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            "$BETTER_AUTH_URL/reset-password")" = "400"
+      - name: Roll back the previous production Worker after an incomplete release
+        if: ${{ always() && steps.deploy.outputs.version != '' && steps.smoke.outcome != 'success' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm --filter @tampiloka/identity exec wrangler rollback

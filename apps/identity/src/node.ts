@@ -62,6 +62,8 @@ const auth = createIdentityAuth({
     GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
   }),
+  resendApiKey: process.env.RESEND_API_KEY,
+  emailFrom: process.env.EMAIL_FROM,
 });
 
 const app = createIdentityApp({
@@ -69,6 +71,7 @@ const app = createIdentityApp({
   auth,
   issuer,
   portal,
+  loginPage: process.env.LOGIN_PAGE_URL,
   trustedOrigins,
   clientLandingDomainSuffixes: process.env.CLIENT_LANDING_DOMAIN_SUFFIXES?.split(",").map((suffix) => suffix.trim()),
   clientLandingProvisioningKey: process.env.CLIENT_LANDING_PROVISIONING_KEY,

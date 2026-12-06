@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { createInteractiveAuthPages, type InteractiveAuthOptions } from "./interactive-auth.js";
+import { createInteractiveAuthPages, createPasswordResetPages, type InteractiveAuthOptions } from "./interactive-auth.js";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
 import { and, eq, inArray, isNull } from "drizzle-orm";
@@ -68,6 +68,13 @@ export interface CreateIdentityAppOptions {
   issuer?: string;
   portal?: PortalConfig;
   interactiveAuth?: InteractiveAuthOptions;
+  /**
+   * Portal login destination for the password-reset pages' back-to-sign-in
+   * link when interactive auth (staging sign-in) is not mounted. Interactive
+   * auth's own `loginPage` takes precedence when both are supplied; without
+   * either, the Portal `/auth/start` URL is used.
+   */
+  loginPage?: string;
   workerVersion?: string;
   trustedOrigins?: string[];
   /**
@@ -155,7 +162,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   const requireVerifiedEmailForInvites =
     options.requireVerifiedEmailForInvites ?? true;
   const app = new Hono();
-  if (options.interactiveAuth) {
+  if (options.interactiveAuth || options.portal) {
     app.onError((_error, c) => c.json({ error: "INTERNAL_SERVER_ERROR" }, 500));
   }
 
@@ -233,7 +240,17 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   });
 
   if (options.portal && options.interactiveAuth) {
+    // Includes /forgot-password and /reset-password in every configuration;
+    // /sign-in and /consent inside this set remain gated on deployCli (see
+    // interactive-auth.ts), so production hosts do not serve them.
     app.route("/", createInteractiveAuthPages(auth, options.portal, db, options.interactiveAuth));
+  } else if (options.portal) {
+    // A configured portal without interactive auth (production) still needs
+    // the password-reset pages: transactional reset emails link to
+    // `${BETTER_AUTH_URL}/reset-password` on this host.
+    app.route("/", createPasswordResetPages(auth, options.portal, {
+      loginPage: options.loginPage,
+    }));
   }
 
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)

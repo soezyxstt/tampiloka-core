@@ -10,6 +10,10 @@ const recipients = new Set([
   "qa-cashier@tampiloka.invalid",
   "qa-outside@tampiloka.invalid",
 ]);
+export function isStagingQaRecipient(email: string): boolean {
+  return recipients.has(email);
+}
+
 const authPath = "/api/auth";
 const sendPath = "/send-verification-email";
 const verifyPath = "/verify-email";
