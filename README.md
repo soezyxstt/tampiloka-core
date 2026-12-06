@@ -54,6 +54,29 @@ pnpm --filter @tampiloka/identity run provision
 pnpm dev:identity
 ```
 
+## Email transaksional & workflow production
+
+Email verifikasi dan atur ulang kata sandi dikirim melalui Resend HTTPS API
+ketika `RESEND_API_KEY` dan `EMAIL_FROM` keduanya terisi (fail-closed dengan
+kode `EMAIL_NOT_CONFIGURED` bila salah satu kosong). Tanpa konfigurasi tersebut,
+verifikasi email dan permintaan reset kata sandi tetap nonaktif seperti
+sebelumnya. Di production, simpan `RESEND_API_KEY` sebagai secret dan
+`EMAIL_FROM` sebagai variable pada environment GitHub `production` (nilai
+berasal dari Infisical; jangan pernah commit nilainya). Jalur QA mailbox
+staging untuk alamat `@tampiloka.invalid` tidak berubah.
+
+Halaman `/forgot-password` dan `/reset-password` tersedia pada origin
+Identity, dengan tautan "Lupa kata sandi?" dari halaman `/sign-in`. Respons
+halaman lupa kata sandi selalu generik agar email tidak dapat dienumerasi.
+
+Workflow **Deploy Identity production** hanya berjalan manual
+(`workflow_dispatch`) dari `refs/heads/main` dengan input
+`confirm_production=true`, memakai environment GitHub `production`, Worker
+`tampiloka-identity`, dan route `auth.tampiloka.site`. Workflow menjalankan
+`pnpm verify`, menerapkan skema, men-deploy Worker, lalu memeriksa `/ready`
+dan OIDC discovery secara publik. Bila smoke check gagal, workflow melakukan
+rollback ke versi Worker sebelumnya (rollback tidak memulihkan database).
+
 ## Notifikasi pesanan aplikasi
 
 Backend Cafe yang terikat ke satu organisasi, outlet, dan layanan dapat

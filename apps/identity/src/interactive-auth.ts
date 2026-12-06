@@ -47,7 +47,7 @@ export function createInteractiveAuthPages(
     });
   }
 
-  function signIn(status = 200) {
+  function signIn(status = 200, queryString = "") {
     return page("Masuk ke Tampiloka", html`
       ${status !== 200 ? html`<p role="alert">Gagal masuk. Coba lagi.</p>` : ""}
       <form method="post">
@@ -55,7 +55,50 @@ export function createInteractiveAuthPages(
         <p><label>Kata sandi <input name="password" type="password" autocomplete="current-password" required></label></p>
         <button>Masuk</button>
       </form>
+      <p><a href="/forgot-password${queryString}">Lupa kata sandi?</a></p>
       ${googleEnabled ? html`<form method="post"><button name="action" value="google">Lanjutkan dengan Google</button></form>` : ""}`, status);
+  }
+
+  function forgotPassword(queryString = "", status = 200) {
+    return page("Lupa kata sandi", html`
+      <p>Masukkan email akun Anda. Jika email terdaftar, kami akan mengirim tautan untuk mengatur ulang kata sandi.</p>
+      <form method="post">
+        <p><label>Email <input name="email" type="email" autocomplete="email" required></label></p>
+        <button>Kirim tautan atur ulang</button>
+      </form>
+      <p><a href="/sign-in${queryString}">Kembali masuk</a></p>`, status);
+  }
+
+  function forgotPasswordSent(queryString = "") {
+    return page("Periksa email Anda", html`
+      <p>Jika email tersebut terdaftar, tautan atur ulang kata sandi telah kami kirim. Periksa kotak masuk Anda.</p>
+      <p><a href="/sign-in${queryString}">Kembali masuk</a></p>`);
+  }
+
+  function resetPassword(token: string, message?: string, status = 200) {
+    return page("Atur ulang kata sandi", html`
+      ${message ? html`<p role="alert">${message}</p>` : ""}
+      <form method="post">
+        <input type="hidden" name="token" value="${token}">
+        <p><label>Kata sandi baru <input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label></p>
+        <p><label>Ulangi kata sandi baru <input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label></p>
+        <button>Simpan kata sandi baru</button>
+      </form>
+      <p><a href="/forgot-password">Minta tautan baru</a></p>
+      <p><a href="${portalStart}">Ke Portal</a></p>`, status);
+  }
+
+  function resetPasswordDone() {
+    return page("Kata sandi berhasil diubah", html`
+      <p>Kata sandi Anda telah diperbarui. Silakan masuk dengan kata sandi baru.</p>
+      <p><a href="${portalStart}">Masuk ke Portal</a></p>`);
+  }
+
+  // Re-encode the current query so it can be carried into same-origin links
+  // without ever trusting a caller-supplied redirect target.
+  function safeQuery(url: URL) {
+    const encoded = new URLSearchParams(url.search).toString();
+    return encoded ? `?${encoded}` : "";
   }
 
   function rejected(status: number) {
@@ -108,7 +151,7 @@ export function createInteractiveAuthPages(
       const query = await currentQuery(url);
       if (!query) return rejected(400);
       if (!post) {
-        if (login) return signIn();
+        if (login) return signIn(200, safeQuery(url));
         if (!(await auth.api.getSession({ headers: c.req.raw.headers }))) return rejected(401);
         const [client] = await db.select({ name: oauthClient.name, disabled: oauthClient.disabled })
           .from(oauthClient).where(eq(oauthClient.clientId, query.get("client_id") ?? ""));
@@ -143,17 +186,90 @@ export function createInteractiveAuthPages(
         method: "POST", headers, body: JSON.stringify({ ...input, oauth_query: query.toString() }),
       }));
       if (result.status === 429) {
-        const response = login ? signIn(429) : rejected(429);
+        const response = login ? signIn(429, safeQuery(url)) : rejected(429);
         const retryAfter = result.headers.get("Retry-After") ?? result.headers.get("X-Retry-After");
         if (retryAfter) response.headers.set("Retry-After", retryAfter);
         return response;
       }
-      if (!result.ok) return login ? signIn(401) : rejected(400);
+      if (!result.ok) return login ? signIn(401, safeQuery(url)) : rejected(400);
       const { url: next } = await result.json() as { url?: unknown };
       const location = typeof next === "string" ? continuation(next, query, google) : null;
       return location ? redirect(location, result) : rejected(400);
     } catch {
       return rejected(400);
+    }
+  });
+
+  app.post("/forgot-password", bodyLimit({ maxSize: 8192 }));
+  app.on(["GET", "POST"], "/forgot-password", async (c) => {
+    const url = new URL(c.req.url);
+    const queryString = safeQuery(url);
+    if (c.req.method === "GET") return forgotPassword(queryString);
+    if (c.req.header("origin") !== portal.issuer) return rejected(403);
+
+    try {
+      const fields = await c.req.parseBody();
+      const email = typeof fields.email === "string" ? fields.email.trim() : "";
+      if (email) {
+        const headers = new Headers({
+          origin: portal.issuer, "Content-Type": "application/json", Accept: "application/json",
+        });
+        if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
+        await auth.handler(new Request(portal.issuer + "/api/auth/request-password-reset", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ email, redirectTo: portal.issuer + "/reset-password" }),
+        }));
+      }
+    } catch {
+      // Always generic: never reveal whether the email exists or delivery is configured.
+    }
+    return forgotPasswordSent(queryString);
+  });
+
+  app.post("/reset-password", bodyLimit({ maxSize: 8192 }));
+  app.on(["GET", "POST"], "/reset-password", async (c) => {
+    const url = new URL(c.req.url);
+    const invalidLink = "Tautan kedaluwarsa atau tidak valid. Minta tautan baru melalui Lupa kata sandi.";
+    if (c.req.method === "GET") {
+      const token = url.searchParams.get("token") ?? "";
+      if (!token) return resetPassword("", invalidLink, 400);
+      return resetPassword(token);
+    }
+    if (c.req.header("origin") !== portal.issuer) return rejected(403);
+
+    let token = "";
+    try {
+      const fields = await c.req.parseBody();
+      token = typeof fields.token === "string" ? fields.token : "";
+      const newPassword = typeof fields.newPassword === "string" ? fields.newPassword : "";
+      const confirmPassword = typeof fields.confirmPassword === "string" ? fields.confirmPassword : "";
+      if (!token) return resetPassword("", invalidLink, 400);
+      if (newPassword.length < 8) return resetPassword(token, "Kata sandi minimal 8 karakter.", 400);
+      if (newPassword.length > 128) return resetPassword(token, "Kata sandi terlalu panjang.", 400);
+      if (confirmPassword !== newPassword) return resetPassword(token, "Konfirmasi kata sandi tidak cocok.", 400);
+
+      const headers = new Headers({
+        origin: portal.issuer, "Content-Type": "application/json", Accept: "application/json",
+      });
+      const cookie = c.req.header("cookie");
+      if (cookie) headers.set("Cookie", cookie);
+      if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
+      const result = await auth.handler(new Request(portal.issuer + "/api/auth/reset-password", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ token, newPassword }),
+      }));
+      if (result.status === 429) {
+        const response = resetPassword(token, "Terlalu banyak percobaan. Coba lagi nanti.", 429);
+        const retryAfter = result.headers.get("Retry-After") ?? result.headers.get("X-Retry-After");
+        if (retryAfter) response.headers.set("Retry-After", retryAfter);
+        return response;
+      }
+      if (!result.ok) return resetPassword(token, invalidLink, 400);
+      return resetPasswordDone();
+    } catch {
+      return resetPassword(token, invalidLink, 400);
     }
   });
   return app;

@@ -24,6 +24,8 @@ export interface WorkerEnv extends NativeProviderEnv {
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_SIGN_IN_ENABLED?: string;
   QA_MAILBOX?: QaMailbox;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
   WORKER_VERSION?: { id: string };
   INTROSPECTION_API_KEY?: string;
 }
@@ -57,6 +59,8 @@ export default {
       consentPage: env.CONSENT_PAGE_URL,
       google,
       qaMailbox: env.QA_MAILBOX,
+      resendApiKey: env.RESEND_API_KEY,
+      emailFrom: env.EMAIL_FROM,
       quiet: portal.deployCli,
       cloudflareIngress: portal.deployCli,
     });

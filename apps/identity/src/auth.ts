@@ -4,7 +4,8 @@ import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { IdentityDb } from "./db/index.js";
 import * as schema from "./db/schema.js";
-import { isNativeOrigin, PORTAL_SCOPES } from "./portal.js";
+import { createTransactionalMailer, type MailFetch } from "./mailer.js";
+import { isNativeOrigin, PORTAL_SCOPES, STAGING_IDENTITY_ISSUER } from "./portal.js";
 import { stagingQaEmailOptions, type QaMailbox } from "./qa-email.js";
 
 export const CLOUDFLARE_CLIENT_IP_HEADER = "cf-connecting-ip";
@@ -20,6 +21,11 @@ export interface CreateIdentityAuthOptions {
   quiet?: boolean;
   cloudflareIngress?: boolean;
   qaMailbox?: QaMailbox;
+  resendApiKey?: string;
+  emailFrom?: string;
+  /** Injectable fetch used by the transactional mailer (defaults to global fetch). */
+  mailerFetch?: MailFetch;
+  mailerTimeoutMs?: number;
   google?: {
     clientId: string;
     clientSecret: string;
@@ -45,11 +51,36 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
     };
   }
 
+  const mailer = createTransactionalMailer({
+    baseURL: options.baseURL,
+    qaMailbox: options.qaMailbox,
+    resendApiKey: options.resendApiKey,
+    emailFrom: options.emailFrom,
+    fetchFn: options.mailerFetch,
+    timeoutMs: options.mailerTimeoutMs,
+  });
+  // Staging QA verification keeps its dedicated mailbox options (including
+  // sendOnSignUp: false). Transactional verification/reset is only wired when
+  // Resend is configured; otherwise Better Auth keeps its fail-closed defaults
+  // (VERIFICATION_EMAIL_NOT_ENABLED / RESET_PASSWORD_DISABLED) and existing
+  // deployments without a mailer are unchanged.
+  const qaStaging = options.baseURL === STAGING_IDENTITY_ISSUER && Boolean(options.qaMailbox);
+  const resendConfigured = mailer.isConfigured();
+
   return betterAuth({
     secret: options.secret,
     ...(options.quiet && { logger: { disabled: true }, onAPIError: { throw: true } }),
     baseURL: options.baseURL,
     ...stagingQaEmailOptions(options.baseURL, options.qaMailbox),
+    ...(!qaStaging && resendConfigured ? {
+      emailVerification: {
+        sendOnSignUp: true,
+        expiresIn: 3600,
+        autoSignInAfterVerification: false,
+        sendVerificationEmail: ({ user, url }: { user: { email: string }; url: string }) =>
+          mailer.sendVerificationEmail({ user, url }),
+      },
+    } : {}),
     ...(options.cloudflareIngress && {
       advanced: { ipAddress: { ipAddressHeaders: [CLOUDFLARE_CLIENT_IP_HEADER] } },
       rateLimit: { enabled: true },
@@ -57,6 +88,10 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
     trustedOrigins: (options.trustedOrigins ?? []).filter((origin) => !isNativeOrigin(origin)),
     emailAndPassword: {
       enabled: true,
+      ...(resendConfigured ? {
+        sendResetPassword: ({ user, url, token }: { user: { email: string }; url: string; token: string }) =>
+          mailer.sendResetPassword({ user, url, token }),
+      } : {}),
     },
     socialProviders,
     database: drizzleAdapter(options.db, {
