@@ -26,9 +26,9 @@ Workflow **Deploy Identity staging** dijalankan manual melalui GitHub Actions. W
 
 Workflow memeriksa konfigurasi dan mencatat versi Worker staging yang aktif sebelum migrasi. Saat Worker belum ada, workflow membuat versi awal yang privat dan mengembalikan HTTP 503. Versi kandidat diunggah dan ID-nya dicatat sebelum aktivasi. Jika aktivasi, pengaitan domain, atau pemeriksaan publik gagal, workflow memulihkan versi sebelumnya selama kandidat masih aktif. Jika Cloudflare menolak rollback karena binding berubah, periksa riwayat deploy dan terapkan versi kode yang diketahui baik dengan binding yang berlaku. Rollback versi Worker tidak memulihkan database Turso atau pengaitan domain.
 
-Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di `apps/identity/drizzle/` dan mendaftarkan dua client first-party. Client web `tampiloka-app` memakai `PORTAL_REDIRECT_URI`. Client native `tampiloka-app-native` memakai `tampiloka://auth/callback`. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan kedua registrasi pada database.
+Perintah `pnpm --filter @tampiloka/identity run provision` menerapkan migrasi di `apps/identity/drizzle/` dan mendaftarkan tiga client first-party. Client web `tampiloka-app` memakai `PORTAL_REDIRECT_URI`. Client native `tampiloka-app-native` memakai `tampiloka://auth/callback`. Client web-admin `tampiloka-web` untuk `tampiloka.site` (`/admin` dan `/docs/internal`) memakai `WEB_ADMIN_REDIRECT_URI` bila disetel, jika tidak diturunkan dari origin `LOGIN_PAGE_URL` dengan path `/api/web-auth/callback` (production: `https://tampiloka.site/api/web-auth/callback`, staging: `https://staging.tampiloka.site/api/web-auth/callback`). Nilai pada provisioning harus sama dengan konfigurasi Worker. Perintah membutuhkan `DATABASE_URL`, `BETTER_AUTH_URL` dan `PORTAL_REDIRECT_URI`. Jalankan pada database yang sudah dikonfirmasi dan dicadangkan. Pengulangan mempertahankan akun dan pendaftaran yang cocok. Jika client atau resource yang sudah ada berbeda, provisioning menolak perubahan registrasi. Worker melayani `/health` untuk liveness dan `/ready` untuk status migrasi dan seluruh registrasi pada database.
 
-Kedua client publik memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
+Client publik first-party memakai S256 PKCE dan meminta resource yang sama dengan issuer Identity, misalnya `https://auth-staging.tampiloka.site`. Discovery tersedia di `/.well-known/openid-configuration`. Origin WebView yang diterima secara tepat adalah `https://localhost` untuk Capacitor Android, `capacitor://localhost` untuk Capacitor iOS, `http://tauri.localhost` untuk Tauri Windows, dan `tauri://localhost` untuk Tauri macOS dan Linux.
 
 Staging juga mendaftarkan `tampiloka-deploy-cli` saat workflow provisioning
 berjalan. Klien publik ini memakai authorization code dengan S256, callback
@@ -50,6 +50,7 @@ export DATABASE_URL=file:.data/identity.db
 export BETTER_AUTH_URL=http://127.0.0.1:8788
 export LOGIN_PAGE_URL=http://127.0.0.1:3000/auth/sign-in
 export PORTAL_REDIRECT_URI=http://127.0.0.1:5175/auth/callback
+export WEB_ADMIN_REDIRECT_URI=http://127.0.0.1:3000/api/web-auth/callback
 pnpm --filter @tampiloka/identity run provision
 pnpm dev:identity
 ```
@@ -119,6 +120,9 @@ provisioning pada database yang dituju. Berikan hanya kemampuan yang diperlukan.
 | `staff` | Buat undangan pemilik atau staf, lihat anggota, dan kelola peran. |
 | `entitlements` | Tetapkan add-on organisasi dan pengecualian per outlet. |
 | `feedback` | Baca dan selesaikan masukan pengguna. |
+| `forms` | Akses konsol web-admin `tampiloka.site` dan formulirnya tanpa kemampuan direktori/staf. |
+
+`GET /v1/admin/me` adalah endpoint identitas operator untuk web-admin `tampiloka.site`. Endpoint menerima access token Bearer hasil alur PKCE client publik `tampiloka-web` (atau sesi cookie Identity) dan membalas `{ user: { id, email, name, emailVerified }, capabilities }`. Pemanggil tanpa autentikasi menerima `401`; pengguna terautentikasi tanpa grant internal-admin aktif atau dengan email belum terverifikasi menerima `403`. Respons `200` berarti pemanggil adalah operator, dan setiap grant aktif — termasuk `forms` saja — cukup untuk membuka shell web-admin dan `/docs/internal`, sedangkan kemampuan spesifik tetap membatasi rute fitur masing-masing di sisi server Identity.
 
 Setelah migrasi diterapkan, jalankan perintah berikut dalam sesi `infisical run`
 untuk lingkungan yang dituju. Daftar kemampuan menggantikan izin internal akun

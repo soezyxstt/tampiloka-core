@@ -15,7 +15,10 @@ const databaseUrl = process.env.DATABASE_URL ?? "file:.data/identity.db";
 const baseURL = process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`;
 const issuer = new URL(baseURL).origin;
 const portal = process.env.PORTAL_REDIRECT_URI
-  ? getPortalConfig(baseURL, process.env.PORTAL_REDIRECT_URI)
+  ? getPortalConfig(baseURL, process.env.PORTAL_REDIRECT_URI, false, {
+      webAdminRedirectUrl: process.env.WEB_ADMIN_REDIRECT_URI,
+      loginPageUrl: process.env.LOGIN_PAGE_URL,
+    })
   : undefined;
 const secret =
   process.env.BETTER_AUTH_SECRET ??

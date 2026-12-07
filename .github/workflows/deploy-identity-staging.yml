@@ -13,6 +13,7 @@ concurrency:
 env:
   BETTER_AUTH_URL: https://auth-staging.tampiloka.site
   PORTAL_REDIRECT_URI: https://app-staging.tampiloka.site/auth/callback
+  WEB_ADMIN_REDIRECT_URI: https://staging.tampiloka.site/api/web-auth/callback
 
 jobs:
   deploy:

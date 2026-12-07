@@ -7,6 +7,8 @@ export const DEPLOY_CLI_CLIENT_ID = "tampiloka-deploy-cli";
 export const DEPLOY_CLI_REDIRECT_URI = "http://127.0.0.1/oauth/callback";
 export const NATIVE_CLIENT_ID = "tampiloka-app-native";
 export const NATIVE_REDIRECT_URI = "tampiloka://auth/callback";
+export const WEB_ADMIN_CLIENT_ID = "tampiloka-web";
+export const WEB_ADMIN_REDIRECT_PATH = "/api/web-auth/callback";
 export const NATIVE_WEBVIEW_ORIGINS = [
   "https://localhost",
   "capacitor://localhost",
@@ -25,8 +27,67 @@ export const PORTAL_SCOPES = [
   "offline_access",
   WORKSPACE_SCOPE,
 ];
+/** `tampiloka-web` mirrors `tampiloka-app`: same scopes, grants and consent posture. */
+export const WEB_ADMIN_SCOPES = PORTAL_SCOPES;
 
-export function getPortalConfig(identityUrl: string, redirectUrl: string, deployCli = false) {
+export interface PortalConfigOptions {
+  /** Explicit `tampiloka-web` callback (`WEB_ADMIN_REDIRECT_URI`). Wins over every default. */
+  webAdminRedirectUrl?: string;
+  /**
+   * Portal login page (`LOGIN_PAGE_URL`). When no explicit web-admin redirect
+   * is configured, the web-admin callback is derived from this URL's origin,
+   * e.g. `https://tampiloka.site/auth/sign-in` →
+   * `https://tampiloka.site/api/web-auth/callback`.
+   */
+  loginPageUrl?: string;
+}
+
+function isAllowedWebUrl(url: URL): boolean {
+  const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  return url.protocol === "https:" || (url.protocol === "http:" && loopback);
+}
+
+function resolveWebAdminRedirectUri(redirect: URL, options: PortalConfigOptions): string {
+  const explicit = options.webAdminRedirectUrl?.trim();
+  if (explicit) {
+    let url: URL;
+    try {
+      url = new URL(explicit);
+    } catch {
+      throw new Error("Invalid web admin redirect URI");
+    }
+    if (
+      !isAllowedWebUrl(url) ||
+      url.username || url.password || url.search || url.hash ||
+      url.pathname !== WEB_ADMIN_REDIRECT_PATH
+    ) {
+      throw new Error("Invalid web admin redirect URI");
+    }
+    return url.href;
+  }
+  const loginPage = options.loginPageUrl?.trim();
+  if (loginPage) {
+    try {
+      const url = new URL(loginPage);
+      // A login-page origin we cannot safely derive a callback from must not
+      // break the (already validated) portal configuration; fall through to
+      // the portal-origin default below.
+      if (!url.username && !url.password && isAllowedWebUrl(url)) {
+        return new URL(WEB_ADMIN_REDIRECT_PATH, url.origin).href;
+      }
+    } catch {
+      // Fall through to the portal-origin default below.
+    }
+  }
+  return new URL(WEB_ADMIN_REDIRECT_PATH, redirect.origin).href;
+}
+
+export function getPortalConfig(
+  identityUrl: string,
+  redirectUrl: string,
+  deployCli = false,
+  options: PortalConfigOptions = {},
+) {
   const identity = new URL(identityUrl);
   const redirect = new URL(redirectUrl);
   for (const url of [identity, redirect]) {
@@ -41,7 +102,8 @@ export function getPortalConfig(identityUrl: string, redirectUrl: string, deploy
   if (identity.pathname !== "/" || redirect.pathname !== "/auth/callback") {
     throw new Error("Identity must use an origin and portal callback must use /auth/callback");
   }
-  return { issuer: identity.origin, redirectUri: redirect.href, deployCli };
+  const webAdminRedirectUri = resolveWebAdminRedirectUri(redirect, options);
+  return { issuer: identity.origin, redirectUri: redirect.href, webAdminRedirectUri, deployCli };
 }
 
 export type PortalConfig = ReturnType<typeof getPortalConfig>;
@@ -51,6 +113,12 @@ export function firstPartyClients(portal: PortalConfig) {
   const clients = [
     { clientId: PORTAL_CLIENT_ID, name: "Tampiloka Web Portal", applicationType: "web", redirectUri: portal.redirectUri, ...portalGrant },
     { clientId: NATIVE_CLIENT_ID, name: "Tampiloka Native App", applicationType: "native", redirectUri: NATIVE_REDIRECT_URI, ...portalGrant },
+    // First-party web-admin client for tampiloka.site (/admin, /docs/internal).
+    // Mirrors tampiloka-app exactly: public client (no secret), PKCE required,
+    // authorization-code + refresh grants, consent skipped (see provision.ts /
+    // isPortalReady, which enforce client_secret IS NULL, auth method 'none',
+    // require_pkce=1 and response_types ["code"] for every registration).
+    { clientId: WEB_ADMIN_CLIENT_ID, name: "Tampiloka Web Admin", applicationType: "web", redirectUri: portal.webAdminRedirectUri, ...portalGrant },
   ];
   if (portal.deployCli) {
     clients.push({
