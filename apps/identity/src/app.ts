@@ -1044,9 +1044,24 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
   app.route("/v1/admin", createInternalAdmin({
     db,
-    authenticate: (request) => request.headers.has("authorization")
-      ? Promise.resolve(null)
-      : requireAuthenticatedUser(request),
+    authenticate: (request) => {
+      if (!request.headers.has("authorization")) {
+        return requireAuthenticatedUser(request);
+      }
+      // Bearer access tokens (e.g. issued to the first-party `tampiloka-web`
+      // PKCE client for tampiloka.site) may call only the read-only operator
+      // identity endpoint. Every other internal-admin route remains
+      // cookie-session-only, exactly as before.
+      let pathname: string;
+      try {
+        pathname = new URL(request.url).pathname;
+      } catch {
+        return Promise.resolve(null);
+      }
+      return request.method === "GET" && pathname === "/v1/admin/me"
+        ? requireAuthenticatedUser(request)
+        : Promise.resolve(null);
+    },
     trustedOrigins: options.trustedOrigins ?? [],
     trustServiceUrl: (url) => isTrustedServiceUrl(url, options.trustedServiceOrigins),
   }));

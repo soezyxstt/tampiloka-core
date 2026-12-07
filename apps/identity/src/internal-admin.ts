@@ -12,8 +12,15 @@ import { registerAdminDirectory } from "./internal-admin-directory.js";
 import { registerAdminStaff } from "./internal-admin-staff.js";
 import { registerAdminFeatures } from "./internal-admin-features.js";
 
+export interface AdminActor {
+  id: string;
+  email: string;
+  name: string;
+  emailVerified: boolean;
+}
+
 type AdminEnv = {
-  Variables: { actorId: string; capabilities: InternalAdminCapability[] };
+  Variables: { actorId: string; actor: AdminActor; capabilities: InternalAdminCapability[] };
 };
 
 export type AdminRoutes = Hono<AdminEnv>;
@@ -21,7 +28,7 @@ export type AdminGuard = (capability: InternalAdminCapability) => MiddlewareHand
 
 export function createInternalAdmin(options: {
   db: IdentityDb;
-  authenticate: (request: Request) => Promise<{ user: { id: string; emailVerified: boolean } } | null>;
+  authenticate: (request: Request) => Promise<{ user: AdminActor } | null>;
   trustedOrigins: readonly string[];
   trustServiceUrl: (url: string) => boolean;
 }) {
@@ -44,6 +51,7 @@ export function createInternalAdmin(options: {
     const capabilities = InternalAdminCapabilitySchema.array().parse(grants.map((grant) => grant.capability));
     if (capabilities.length === 0) return c.json({ error: "FORBIDDEN" }, 403);
     c.set("actorId", identity.user.id);
+    c.set("actor", identity.user);
     c.set("capabilities", capabilities);
     return next();
   });
@@ -54,6 +62,25 @@ export function createInternalAdmin(options: {
   };
 
   app.get("/access", (c) => c.json({ capabilities: c.get("capabilities") }));
+
+  // Operator identity for the first-party web admin (tampiloka.site). The
+  // caller wiring in app.ts additionally accepts the standard Bearer JWT
+  // verifier for this read-only route only; every other admin route stays
+  // cookie-session-only. Reaching this handler means the caller is
+  // authenticated, has a verified email and holds at least one active
+  // internal-admin grant (see the middleware above: 401 / 403 otherwise).
+  app.get("/me", (c) => {
+    const actor = c.get("actor");
+    return c.json({
+      user: {
+        id: actor.id,
+        email: actor.email,
+        name: actor.name,
+        emailVerified: actor.emailVerified,
+      },
+      capabilities: c.get("capabilities"),
+    });
+  });
   registerAdminDirectory(app, db, requireGrant, options.trustServiceUrl);
   registerAdminStaff(app, db, requireGrant);
   registerAdminFeatures(app, db, requireGrant);

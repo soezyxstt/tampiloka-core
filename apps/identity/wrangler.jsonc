@@ -18,6 +18,7 @@
     "LOGIN_PAGE_URL": "https://tampiloka.site/auth/sign-in",
     "CONSENT_PAGE_URL": "https://tampiloka.site/auth/consent",
     "PORTAL_REDIRECT_URI": "https://app.tampiloka.site/auth/callback",
+    "WEB_ADMIN_REDIRECT_URI": "https://tampiloka.site/api/web-auth/callback",
     "GOOGLE_SIGN_IN_ENABLED": "false",
     "TRUSTED_ORIGINS": "https://tampiloka.site,https://app.tampiloka.site"
   },
@@ -35,6 +36,7 @@
         "LOGIN_PAGE_URL": "https://staging.tampiloka.site/auth/sign-in",
         "CONSENT_PAGE_URL": "https://staging.tampiloka.site/auth/consent",
         "PORTAL_REDIRECT_URI": "https://app-staging.tampiloka.site/auth/callback",
+        "WEB_ADMIN_REDIRECT_URI": "https://staging.tampiloka.site/api/web-auth/callback",
         "GOOGLE_SIGN_IN_ENABLED": "false",
         "TRUSTED_ORIGINS": "https://staging.tampiloka.site,https://app-staging.tampiloka.site"
       },

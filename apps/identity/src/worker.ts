@@ -15,6 +15,8 @@ export interface WorkerEnv extends NativeProviderEnv {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
   PORTAL_REDIRECT_URI: string;
+  /** Explicit `tampiloka-web` callback; defaults from `LOGIN_PAGE_URL`'s origin. */
+  WEB_ADMIN_REDIRECT_URI?: string;
   TRUSTED_ORIGINS?: string;
   CLIENT_LANDING_DOMAIN_SUFFIXES?: string;
   CLIENT_LANDING_PROVISIONING_KEY?: string;
@@ -36,7 +38,8 @@ export default {
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
     }
     const portal = getPortalConfig(env.BETTER_AUTH_URL, env.PORTAL_REDIRECT_URI,
-      new URL(env.BETTER_AUTH_URL).origin === STAGING_IDENTITY_ISSUER);
+      new URL(env.BETTER_AUTH_URL).origin === STAGING_IDENTITY_ISSUER,
+      { webAdminRedirectUrl: env.WEB_ADMIN_REDIRECT_URI, loginPageUrl: env.LOGIN_PAGE_URL });
     // Cloudflare sets the connecting IP on direct ingress. Same-zone Worker
     // subrequests can change that value through their x-real-ip header.
     const clientIp = "cf" in request && request.cf && !request.headers.has("cf-worker")

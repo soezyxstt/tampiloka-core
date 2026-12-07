@@ -14,7 +14,7 @@ it("upgrades the Phase 3 schema without losing migration history", async () => {
     await bootstrapIdentitySchema(client);
     await bootstrapIdentitySchema(client);
     const applied = await client.execute("SELECT version FROM identity_migrations ORDER BY version");
-    expect(applied.rows.map(row => row.version)).toEqual([...previous, "0004_native_delivery"]);
+    expect(applied.rows.map(row => row.version)).toEqual([...previous, "0004_native_delivery", "0005_internal_admin_forms"]);
     const tables = await client.execute(`
       SELECT name FROM sqlite_master WHERE type = 'table' AND name IN
         ('client_landings', 'native_push_devices', 'native_order_notices', 'native_push_deliveries')

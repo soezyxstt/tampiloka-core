@@ -12,7 +12,7 @@ const { DATABASE_URL, DATABASE_AUTH_TOKEN } = process.env;
 
 if (!DATABASE_URL || !email.success || (!revoke && !capabilities.success)) {
   console.error(
-    "Provide DATABASE_URL, a verified Identity email and capabilities: directory staff entitlements feedback. Use --revoke to remove all grants.",
+    `Provide DATABASE_URL, a verified Identity email and capabilities: ${InternalAdminCapabilitySchema.options.join(" ")}. Use --revoke to remove all grants.`,
   );
   process.exit(1);
 }
