@@ -72,6 +72,10 @@ jobs:
           GOOGLE_SIGN_IN_ENABLED: ${{ vars.GOOGLE_SIGN_IN_ENABLED || 'false' }}
           CLIENT_LANDING_DOMAIN_SUFFIXES: ${{ vars.CLIENT_LANDING_DOMAIN_SUFFIXES }}
           CLIENT_LANDING_PROVISIONING_KEY: ${{ secrets.CLIENT_LANDING_PROVISIONING_KEY }}
+          NATIVE_PUSH_PUBLISHER_KEY: ${{ secrets.NATIVE_PUSH_PUBLISHER_KEY }}
+          NATIVE_FCM_PROJECT_ID: ${{ secrets.NATIVE_FCM_PROJECT_ID }}
+          NATIVE_FCM_CLIENT_EMAIL: ${{ secrets.NATIVE_FCM_CLIENT_EMAIL }}
+          NATIVE_FCM_PRIVATE_KEY: ${{ secrets.NATIVE_FCM_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           export WRANGLER_OUTPUT_FILE_PATH="$(mktemp)"
@@ -98,6 +102,13 @@ jobs:
             if (landingKey.length < 32) throw new Error("Production landing provisioning key must have at least 32 characters");
             keys.push("CLIENT_LANDING_DOMAIN_SUFFIXES", "CLIENT_LANDING_PROVISIONING_KEY");
           }
+          const fcmKeys = ["NATIVE_FCM_PROJECT_ID", "NATIVE_FCM_CLIENT_EMAIL", "NATIVE_FCM_PRIVATE_KEY"];
+          const fcmConfigured = fcmKeys.filter((key) => process.env[key]?.trim());
+          if (fcmConfigured.length !== 0 && fcmConfigured.length !== fcmKeys.length) {
+            throw new Error("Configure NATIVE_FCM_PROJECT_ID, NATIVE_FCM_CLIENT_EMAIL and NATIVE_FCM_PRIVATE_KEY together for production FCM");
+          }
+          if (fcmConfigured.length === fcmKeys.length) keys.push(...fcmKeys);
+          if (process.env.NATIVE_PUSH_PUBLISHER_KEY?.trim()) keys.push("NATIVE_PUSH_PUBLISHER_KEY");
           process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key]]))));
           NODE
           version="$(jq -ser 'map(select(.type == "deploy")) | last | .version_id | select(test("^[0-9a-f-]{36}$"))' "$WRANGLER_OUTPUT_FILE_PATH")"
