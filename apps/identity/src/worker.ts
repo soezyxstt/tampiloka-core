@@ -96,23 +96,39 @@ export default {
     }
     return app.fetch(request);
   },
-  async scheduled(controller: { cron: string }, env: WorkerEnv) {
+  async scheduled(controller: { cron: string; scheduledTime?: number }, env: WorkerEnv) {
     const options = nativeDeliveryOptions(env);
-    const feedback = controller.cron === "15 * * * *";
-    if (!feedback && !options.publisherKey) return;
+    // The Worker uses a single minutely cron (Cloudflare Workers Free allows
+    // only 5 crons per account), so the hourly feedback purge runs whenever
+    // this tick lands at UTC :15 instead of via a second "15 * * * *" cron.
+    // The legacy cron string still triggers the purge for backward
+    // compatibility with existing callers/tests.
+    const feedback = controller.cron === "15 * * * *" ||
+      (controller.scheduledTime !== undefined && new Date(controller.scheduledTime).getUTCMinutes() === 15);
+    const sweep = Boolean(options.publisherKey);
+    if (!feedback && !sweep) return;
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN) throw new Error("IDENTITY_DATABASE_UNAVAILABLE");
     let connection: ReturnType<typeof createIdentityDb> | undefined;
+    const failures: string[] = [];
     try {
       connection = createIdentityDb({ url: env.DATABASE_URL, authToken: env.DATABASE_AUTH_TOKEN });
       const { db } = connection;
-      if (feedback) await purgeExpiredFeedbackScreenshots(db);
-      else await sweepNativeDeliveries(db, options);
+      if (sweep) {
+        try { await sweepNativeDeliveries(db, options); }
+        catch { failures.push("NATIVE_DELIVERY_SWEEP_FAILED"); }
+      }
+      if (feedback) {
+        try { await purgeExpiredFeedbackScreenshots(db); }
+        catch { failures.push("FEEDBACK_RETENTION_FAILED"); }
+      }
     } catch {
-      const message = feedback ? "FEEDBACK_RETENTION_FAILED" : "NATIVE_DELIVERY_SWEEP_FAILED";
-      console.error(message);
-      throw new Error(message);
+      failures.push(feedback && !sweep ? "FEEDBACK_RETENTION_FAILED" : "NATIVE_DELIVERY_SWEEP_FAILED");
     } finally {
       connection?.client.close();
+    }
+    if (failures.length > 0) {
+      for (const message of failures) console.error(message);
+      throw new Error(failures[0]);
     }
   },
 };
