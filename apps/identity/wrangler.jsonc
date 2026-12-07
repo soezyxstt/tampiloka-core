@@ -8,7 +8,7 @@
   "preview_urls": false,
   "routes": [{ "pattern": "auth.tampiloka.site", "custom_domain": true }],
   "version_metadata": { "binding": "WORKER_VERSION" },
-  "triggers": { "crons": ["* * * * *", "15 * * * *"] },
+  "triggers": { "crons": ["* * * * *"] },
   "observability": {
     "enabled": true,
     "traces": { "enabled": true, "head_sampling_rate": 0.1 }
@@ -23,7 +23,7 @@
   },
   "env": {
     "staging": {
-      "triggers": { "crons": ["* * * * *", "15 * * * *"] },
+      "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,
       "preview_urls": false,
       "observability": { "enabled": false, "logs": { "enabled": false }, "traces": { "enabled": false } },
