@@ -1,4 +1,8 @@
-import type { NativeBridge, TampilokaPlatform } from "./types.js";
+import {
+  NativeBridgeError,
+  type NativeBridge,
+  type TampilokaPlatform,
+} from "./types.js";
 import { createWebBridge } from "./web.js";
 
 interface TauriInternals {
@@ -46,20 +50,36 @@ function createTauriBridge(): NativeBridge {
       },
     },
     printer: {
-      async printReceipt(payload) {
+      async printReceipt(payload, options) {
         try {
           await invoke("tampiloka_print_receipt", { payload });
-        } catch {
-          await fallback.printer.printReceipt(payload);
+        } catch (err) {
+          if (options?.allowWebFallback) {
+            await fallback.printer.printReceipt(payload);
+            return;
+          }
+          throw new NativeBridgeError(
+            "PRINTER_FAILED",
+            "Native receipt printing failed",
+            err,
+          );
         }
       },
     },
     notifications: {
-      async notify(payload) {
+      async notify(payload, options) {
         try {
           await invoke("tampiloka_notify", { payload });
-        } catch {
-          await fallback.notifications.notify(payload);
+        } catch (err) {
+          if (options?.allowWebFallback) {
+            await fallback.notifications.notify(payload);
+            return;
+          }
+          throw new NativeBridgeError(
+            "NOTIFICATION_FAILED",
+            "Native notification failed",
+            err,
+          );
         }
       },
     },
@@ -69,11 +89,18 @@ function createTauriBridge(): NativeBridge {
       },
     },
     scanner: {
-      async scanBarcode() {
+      async scanBarcode(options) {
         try {
           return await invoke<string | null>("tampiloka_scan_barcode");
-        } catch {
-          return null;
+        } catch (err) {
+          if (options?.allowWebFallback) {
+            return fallback.scanner.scanBarcode();
+          }
+          throw new NativeBridgeError(
+            "SCANNER_FAILED",
+            "Native barcode scan failed",
+            err,
+          );
         }
       },
     },
@@ -93,7 +120,7 @@ function createCapacitorBridge(): NativeBridge {
           const res = (await plugin.get({ key })) as { value?: string };
           return res?.value ?? null;
         }
-        throw new Error("SECURE_STORAGE_UNAVAILABLE");
+        throw new NativeBridgeError("SECURE_STORAGE_UNAVAILABLE");
       },
       async set(key, value) {
         const plugin = plugins().SecureStoragePlugin;
@@ -101,7 +128,7 @@ function createCapacitorBridge(): NativeBridge {
           await plugin.set({ key, value });
           return;
         }
-        throw new Error("SECURE_STORAGE_UNAVAILABLE");
+        throw new NativeBridgeError("SECURE_STORAGE_UNAVAILABLE");
       },
       async remove(key) {
         const plugin = plugins().SecureStoragePlugin;
@@ -109,29 +136,67 @@ function createCapacitorBridge(): NativeBridge {
           await plugin.remove({ key });
           return;
         }
-        throw new Error("SECURE_STORAGE_UNAVAILABLE");
+        throw new NativeBridgeError("SECURE_STORAGE_UNAVAILABLE");
       },
     },
     printer: {
-      async printReceipt(payload) {
+      async printReceipt(payload, options) {
         const plugin = plugins().TampilokaPrinter;
         if (plugin?.printReceipt) {
-          await plugin.printReceipt(payload);
+          try {
+            await plugin.printReceipt(payload);
+            return;
+          } catch (err) {
+            if (options?.allowWebFallback) {
+              await fallback.printer.printReceipt(payload);
+              return;
+            }
+            throw new NativeBridgeError(
+              "PRINTER_FAILED",
+              "Native receipt printing failed",
+              err,
+            );
+          }
+        }
+        if (options?.allowWebFallback) {
+          await fallback.printer.printReceipt(payload);
           return;
         }
-        await fallback.printer.printReceipt(payload);
+        throw new NativeBridgeError(
+          "BRIDGE_UNAVAILABLE",
+          "Capacitor TampilokaPrinter plugin unavailable",
+        );
       },
     },
     notifications: {
-      async notify(payload) {
+      async notify(payload, options) {
         const plugin = plugins().LocalNotifications;
         if (plugin?.schedule) {
-          await plugin.schedule({
-            notifications: [{ id: Date.now() % 2147483647, ...payload }],
-          });
+          try {
+            await plugin.schedule({
+              notifications: [{ id: Date.now() % 2147483647, ...payload }],
+            });
+            return;
+          } catch (err) {
+            if (options?.allowWebFallback) {
+              await fallback.notifications.notify(payload);
+              return;
+            }
+            throw new NativeBridgeError(
+              "NOTIFICATION_FAILED",
+              "Native notification failed",
+              err,
+            );
+          }
+        }
+        if (options?.allowWebFallback) {
+          await fallback.notifications.notify(payload);
           return;
         }
-        await fallback.notifications.notify(payload);
+        throw new NativeBridgeError(
+          "BRIDGE_UNAVAILABLE",
+          "Capacitor LocalNotifications plugin unavailable",
+        );
       },
     },
     authBrowser: {
@@ -145,31 +210,58 @@ function createCapacitorBridge(): NativeBridge {
       },
     },
     scanner: {
-      async scanBarcode() {
+      async scanBarcode(options) {
         const scanner = plugins().BarcodeScanner;
         if (scanner?.scan) {
-          const res = (await scanner.scan()) as { content?: string };
-          return res?.content ?? null;
+          try {
+            const res = (await scanner.scan()) as { content?: string };
+            return res?.content ?? null;
+          } catch (err) {
+            if (options?.allowWebFallback) {
+              return fallback.scanner.scanBarcode();
+            }
+            throw new NativeBridgeError(
+              "SCANNER_FAILED",
+              "Native barcode scan failed",
+              err,
+            );
+          }
         }
-        return null;
+        if (options?.allowWebFallback) {
+          return fallback.scanner.scanBarcode();
+        }
+        throw new NativeBridgeError(
+          "BRIDGE_UNAVAILABLE",
+          "Capacitor BarcodeScanner plugin unavailable",
+        );
       },
     },
   };
 }
 
-let activeBridge: NativeBridge | null = null;
+let customBridge: NativeBridge | null = null;
+let detectedBridge: NativeBridge | null = null;
 
 export function getNativeBridge(): NativeBridge {
-  if (activeBridge) return activeBridge;
+  if (customBridge) return customBridge;
+  if (detectedBridge && detectedBridge.platform !== "web") {
+    return detectedBridge;
+  }
+
   const platform = detectPlatform();
-  if (platform === "tauri") activeBridge = createTauriBridge();
-  else if (platform === "capacitor") activeBridge = createCapacitorBridge();
-  else activeBridge = createWebBridge();
-  return activeBridge;
+  if (platform === "tauri") {
+    detectedBridge = createTauriBridge();
+  } else if (platform === "capacitor") {
+    detectedBridge = createCapacitorBridge();
+  } else if (!detectedBridge) {
+    detectedBridge = createWebBridge();
+  }
+  return detectedBridge;
 }
 
 export function setNativeBridge(bridge: NativeBridge | null): void {
-  activeBridge = bridge;
+  customBridge = bridge;
+  detectedBridge = null;
 }
 
 export * from "./types.js";

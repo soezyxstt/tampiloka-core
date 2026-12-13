@@ -31,7 +31,7 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
       trustedOrigins: [consoleOrigin],
     });
     const app = createIdentityApp({
-      db, auth, trustedOrigins: [consoleOrigin], introspectionApiKey: "integration-introspect-key",
+      db, auth, trustedOrigins: [consoleOrigin], introspectionApiKey: "integration-introspect-key-at-least-32-chars",
     });
     function request(
       method: string,
@@ -166,7 +166,7 @@ it("isolates internal capabilities and manages directory, staff, entitlements an
       return expectJson<{ active: boolean; entitlements?: string[]; geofence?: typeof geofence }>(
         await request("POST", "/v1/access/introspect", null, {
           organizationId: org.id, outletId: outlet.id, serviceInstanceId: service.id, userId,
-        }, consoleOrigin, { "x-tampiloka-introspect-key": "integration-introspect-key" }), 200,
+        }, consoleOrigin, { "x-tampiloka-introspect-key": "integration-introspect-key-at-least-32-chars" }), 200,
       );
     }
     expect(await introspect(owner.id)).toMatchObject({ active: true, entitlements: ["selfie-attendance"], geofence });

@@ -31,7 +31,7 @@ async function createTestHarness() {
     db,
     auth,
     issuer: "http://identity.test",
-    introspectionApiKey: "test-introspect-key",
+    introspectionApiKey: "test-introspect-key-at-least-32-chars",
     requireVerifiedEmailForInvites: true,
   });
 
@@ -274,7 +274,7 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-tampiloka-introspect-key": "test-introspect-key",
+            "x-tampiloka-introspect-key": "test-introspect-key-at-least-32-chars",
           },
           body: JSON.stringify({
             userId: budi.user.id,
@@ -295,7 +295,7 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-tampiloka-introspect-key": "test-introspect-key",
+            "x-tampiloka-introspect-key": "test-introspect-key-at-least-32-chars",
           },
           body: JSON.stringify({
             userId: budi.user.id,
@@ -326,7 +326,7 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-tampiloka-introspect-key": "test-introspect-key",
+            "x-tampiloka-introspect-key": "test-introspect-key-at-least-32-chars",
           },
           body: JSON.stringify({
             userId: budi.user.id,
@@ -411,7 +411,7 @@ describe("tampiloka-identity real E2E & security enforcement", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-tampiloka-introspect-key": "test-introspect-key",
+            "x-tampiloka-introspect-key": "test-introspect-key-at-least-32-chars",
           },
           body: JSON.stringify({
             userId: owner.user.id,

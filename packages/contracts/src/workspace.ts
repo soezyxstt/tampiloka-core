@@ -71,10 +71,91 @@ export interface ResolvePostLoginInput {
   lastWorkspace?: LastWorkspacePreference | null;
 }
 
+function normalizePathPrefix(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, "");
+  return trimmed === "" || trimmed === "/" ? "" : trimmed;
+}
+
+function matchesPathPrefix(targetPath: string, servicePrefix: string): boolean {
+  if (servicePrefix === "") return true;
+  return targetPath === servicePrefix || targetPath.startsWith(`${servicePrefix}/`);
+}
+
+function resolveRequestedOutletId(
+  workspace: WorkspaceEntry,
+  serviceMetadata: Record<string, unknown>,
+  targetUrl: URL,
+): { requested: boolean; outletId: string | null } {
+  const queryOutletId = targetUrl.searchParams.get("outletId");
+  if (queryOutletId) {
+    return { requested: true, outletId: queryOutletId };
+  }
+
+  const queryOutletSlug = targetUrl.searchParams.get("outlet");
+  if (queryOutletSlug) {
+    const bySlug = workspace.outlets.find(
+      (o) => o.slug === queryOutletSlug || o.id === queryOutletSlug,
+    );
+    return { requested: true, outletId: bySlug?.id ?? queryOutletSlug };
+  }
+
+  const metadataOutletId = serviceMetadata.outletId;
+  if (typeof metadataOutletId === "string" && metadataOutletId.length > 0) {
+    return { requested: true, outletId: metadataOutletId };
+  }
+
+  return { requested: false, outletId: null };
+}
+
+function hasWorkspaceServiceAccess(
+  workspace: WorkspaceEntry,
+  serviceId: string,
+  serviceMetadata: Record<string, unknown>,
+  targetUrl: URL,
+): boolean {
+  const activeOutletIds = new Set(
+    workspace.outlets.filter((o) => o.status === "active").map((o) => o.id),
+  );
+  const { requested, outletId } = resolveRequestedOutletId(
+    workspace,
+    serviceMetadata,
+    targetUrl,
+  );
+
+  if (requested) {
+    if (!outletId || (workspace.outlets.length > 0 && !activeOutletIds.has(outletId))) {
+      return false;
+    }
+    return evaluateRoleAccess({
+      assignments: workspace.roles,
+      organizationId: workspace.organization.id,
+      outletId,
+      serviceInstanceId: serviceId,
+    }).allowed;
+  }
+
+  const activeRoles = getActiveRoleAssignments(workspace.roles);
+  return activeRoles.some((role) => {
+    if (role.organizationId !== workspace.organization.id) return false;
+    if (role.serviceInstanceId !== null && role.serviceInstanceId !== serviceId) {
+      return false;
+    }
+    if (role.outletId !== null && !activeOutletIds.has(role.outletId)) {
+      return false;
+    }
+    return true;
+  });
+}
+
 function findMatchingServiceForUrl(
   workspaces: readonly WorkspaceEntry[],
   returnTo: string,
-): { workspace: WorkspaceEntry; serviceId: string } | null {
+): {
+  workspace: WorkspaceEntry;
+  serviceId: string;
+  serviceMetadata: Record<string, unknown>;
+  targetUrl: URL;
+} | null {
   let targetUrl: URL;
   try {
     targetUrl = new URL(returnTo);
@@ -82,20 +163,55 @@ function findMatchingServiceForUrl(
     return null;
   }
 
+  const targetPath = normalizePathPrefix(targetUrl.pathname);
+  let bestMatch: {
+    workspace: WorkspaceEntry;
+    serviceId: string;
+    serviceMetadata: Record<string, unknown>;
+    prefixLength: number;
+    hasAccess: boolean;
+  } | null = null;
+
   for (const ws of workspaces) {
     for (const svc of ws.services) {
       if (svc.status !== "active") continue;
+      let svcUrl: URL;
       try {
-        const svcUrl = new URL(svc.baseUrl);
-        if (svcUrl.origin === targetUrl.origin) {
-          return { workspace: ws, serviceId: svc.id };
-        }
+        svcUrl = new URL(svc.baseUrl);
       } catch {
         continue;
       }
+      if (svcUrl.origin !== targetUrl.origin) continue;
+
+      const svcPrefix = normalizePathPrefix(svcUrl.pathname);
+      if (!matchesPathPrefix(targetPath, svcPrefix)) continue;
+
+      const prefixLength = svcPrefix.length;
+      const hasAccess = hasWorkspaceServiceAccess(ws, svc.id, svc.metadata, targetUrl);
+
+      if (
+        !bestMatch ||
+        prefixLength > bestMatch.prefixLength ||
+        (prefixLength === bestMatch.prefixLength && hasAccess && !bestMatch.hasAccess)
+      ) {
+        bestMatch = {
+          workspace: ws,
+          serviceId: svc.id,
+          serviceMetadata: svc.metadata,
+          prefixLength,
+          hasAccess,
+        };
+      }
     }
   }
-  return null;
+
+  if (!bestMatch) return null;
+  return {
+    workspace: bestMatch.workspace,
+    serviceId: bestMatch.serviceId,
+    serviceMetadata: bestMatch.serviceMetadata,
+    targetUrl,
+  };
 }
 
 /**
@@ -123,12 +239,11 @@ export function resolvePostLoginDestination(
       };
     }
 
-    const activeRoles = getActiveRoleAssignments(matched.workspace.roles);
-    const hasServiceAccess = activeRoles.some(
-      (role) =>
-        role.organizationId === matched.workspace.organization.id &&
-        (role.serviceInstanceId === null ||
-          role.serviceInstanceId === matched.serviceId),
+    const hasServiceAccess = hasWorkspaceServiceAccess(
+      matched.workspace,
+      matched.serviceId,
+      matched.serviceMetadata,
+      matched.targetUrl,
     );
 
     if (!hasServiceAccess) {

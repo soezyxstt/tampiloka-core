@@ -80,6 +80,7 @@ export function stagingQaEmailOptions(baseURL: string, mailbox?: QaMailbox) {
             body: JSON.stringify({ recipient: user.email, verificationUrl: url }),
             // This Worker compatibility date supports manual redirects. Only 204 succeeds.
             redirect: "manual",
+            signal: AbortSignal.timeout(10_000),
           });
           if (response.status === 204) return;
         } catch {

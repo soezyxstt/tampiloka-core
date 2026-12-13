@@ -130,6 +130,7 @@ export function createTransactionalMailer(options: TransactionalMailerOptions): 
             body: JSON.stringify({ recipient: user.email, verificationUrl: url }),
             // This Worker compatibility date supports manual redirects. Only 204 succeeds.
             redirect: "manual",
+            signal: AbortSignal.timeout(timeoutMs),
           });
           if (response.status === 204) return;
         } catch {

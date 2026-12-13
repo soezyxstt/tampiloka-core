@@ -1,28 +1,43 @@
 import type { NativeBridge } from "./types.js";
 
-const memoryStore = new Map<string, string>();
-
 export function createWebBridge(): NativeBridge {
+  const memoryStore = new Map<string, string>();
+
   return {
     platform: "web",
     storage: {
       async get(key) {
-        if (typeof globalThis.localStorage !== "undefined") {
-          return globalThis.localStorage.getItem(key);
+        if (memoryStore.has(key)) {
+          return memoryStore.get(key) ?? null;
         }
-        return memoryStore.get(key) ?? null;
+        try {
+          if (typeof globalThis.localStorage !== "undefined") {
+            return globalThis.localStorage.getItem(key);
+          }
+        } catch {
+          // Fall back to per-instance memory store when localStorage is blocked.
+        }
+        return null;
       },
       async set(key, value) {
-        if (typeof globalThis.localStorage !== "undefined") {
-          globalThis.localStorage.setItem(key, value);
-          return;
+        try {
+          if (typeof globalThis.localStorage !== "undefined") {
+            globalThis.localStorage.setItem(key, value);
+            memoryStore.delete(key);
+            return;
+          }
+        } catch {
+          // Fall back to per-instance memory store on SecurityError / QuotaExceededError.
         }
         memoryStore.set(key, value);
       },
       async remove(key) {
-        if (typeof globalThis.localStorage !== "undefined") {
-          globalThis.localStorage.removeItem(key);
-          return;
+        try {
+          if (typeof globalThis.localStorage !== "undefined") {
+            globalThis.localStorage.removeItem(key);
+          }
+        } catch {
+          // Ignore storage access errors and ensure memory fallback is cleared.
         }
         memoryStore.delete(key);
       },

@@ -20,9 +20,20 @@ const portal = process.env.PORTAL_REDIRECT_URI
       loginPageUrl: process.env.LOGIN_PAGE_URL,
     })
   : undefined;
-const secret =
-  process.env.BETTER_AUTH_SECRET ??
+const DEV_DEFAULT_SECRET =
   "dev-only-tampiloka-identity-secret-change-in-production-32chars";
+const isExplicitDevOrTest =
+  process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
+const envSecret = process.env.BETTER_AUTH_SECRET?.trim();
+if (
+  !isExplicitDevOrTest &&
+  (!envSecret || envSecret.length < 32 || envSecret === DEV_DEFAULT_SECRET)
+) {
+  throw new Error(
+    "BETTER_AUTH_SECRET must be set to a strong secret (>= 32 characters) outside development/test mode",
+  );
+}
+const secret = envSecret || DEV_DEFAULT_SECRET;
 
 if (databaseUrl.startsWith("file:")) {
   const filePath = databaseUrl.slice("file:".length);
@@ -67,6 +78,7 @@ const auth = createIdentityAuth({
   }),
   resendApiKey: process.env.RESEND_API_KEY,
   emailFrom: process.env.EMAIL_FROM,
+  rateLimitEnabled: !isExplicitDevOrTest,
 });
 
 const app = createIdentityApp({
@@ -80,6 +92,7 @@ const app = createIdentityApp({
   clientLandingProvisioningKey: process.env.CLIENT_LANDING_PROVISIONING_KEY,
   introspectionApiKey: process.env.INTROSPECTION_API_KEY,
   nativeDelivery: nativeDeliveryOptions(process.env, sendViaHttp2),
+  readyCacheTtlMs: 15_000,
 });
 
 serve({ fetch: app.fetch, port }, () => {

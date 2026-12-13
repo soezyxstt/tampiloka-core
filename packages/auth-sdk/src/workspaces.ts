@@ -3,6 +3,7 @@ import {
   type LastWorkspacePreference,
   type WorkspaceContext,
 } from "@tampiloka/contracts";
+import { composeFetchSignal } from "./fetch-signal.js";
 
 export interface FetchWorkspacesOptions {
   identityBaseUrl: string;
@@ -11,6 +12,8 @@ export interface FetchWorkspacesOptions {
   returnTo?: string;
   lastWorkspace?: LastWorkspacePreference;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export async function fetchMyWorkspaces(
@@ -44,6 +47,7 @@ export async function fetchMyWorkspaces(
     method: "GET",
     headers,
     credentials: "include",
+    signal: composeFetchSignal(options.signal, options.timeoutMs),
   });
 
   if (!res.ok) {

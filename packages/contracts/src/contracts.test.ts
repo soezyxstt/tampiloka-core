@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  OrganizationSchema,
+  OutletSchema,
+  RoleAssignmentSchema,
+  ServiceInstanceSchema,
+  TampilokaJwtClaimsSchema,
+  WorkspaceFeedbackInputSchema,
   canAssignRole,
   evaluateRoleAccess,
   evaluateRoleGrantPermission,
@@ -261,5 +267,138 @@ describe("resolvePostLoginDestination", () => {
       pendingInvitationCount: 2,
     });
     expect(dest).toEqual({ action: "no_business", pendingInvitationCount: 2 });
+  });
+
+  it("matches longest normalized baseUrl path prefix and respects outlet scope", () => {
+    const multiServiceWorkspace: WorkspaceEntry = {
+      ...gp,
+      services: [
+        {
+          id: "org-gp-svc-root",
+          organizationId: "org-gp",
+          serviceType: "landing",
+          label: "Root",
+          baseUrl: "https://gulapadi.tampiloka.site/",
+          status: "active",
+          metadata: {},
+        },
+        {
+          id: "org-gp-svc-pos",
+          organizationId: "org-gp",
+          serviceType: "cafe",
+          label: "POS",
+          baseUrl: "https://gulapadi.tampiloka.site/pos/",
+          status: "active",
+          metadata: {},
+        },
+      ],
+    };
+
+    const matchedPos = resolvePostLoginDestination({
+      workspaces: [multiServiceWorkspace],
+      returnTo: "https://gulapadi.tampiloka.site/pos/checkout?outletId=org-gp-outlet-1",
+    });
+    expect(matchedPos).toEqual({
+      action: "redirect_return_to",
+      url: "https://gulapadi.tampiloka.site/pos/checkout?outletId=org-gp-outlet-1",
+      organizationId: "org-gp",
+      serviceInstanceId: "org-gp-svc-pos",
+    });
+
+    const deniedWrongOutlet = resolvePostLoginDestination({
+      workspaces: [multiServiceWorkspace],
+      returnTo: "https://gulapadi.tampiloka.site/pos/checkout?outletId=org-gp-outlet-2",
+    });
+    expect(deniedWrongOutlet.action).toBe("access_denied");
+
+    // Prefix boundary check: /pos2 must NOT match /pos
+    const matchedRoot = resolvePostLoginDestination({
+      workspaces: [multiServiceWorkspace],
+      returnTo: "https://gulapadi.tampiloka.site/pos2/info",
+    });
+    expect(matchedRoot).toEqual({
+      action: "redirect_return_to",
+      url: "https://gulapadi.tampiloka.site/pos2/info",
+      organizationId: "org-gp",
+      serviceInstanceId: "org-gp-svc-root",
+    });
+  });
+});
+
+describe("hardened contract schemas", () => {
+  it("requires explicit status and revokedAt (no fail-open defaults)", () => {
+    expect(
+      OrganizationSchema.safeParse({
+        id: "org-1",
+        slug: "gp",
+        name: "Gula Padi",
+        createdAt: "2026-11-29T00:00:00.000Z",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      OutletSchema.safeParse({
+        id: "out-1",
+        organizationId: "org-1",
+        slug: "garut",
+        name: "Garut",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ServiceInstanceSchema.safeParse({
+        id: "svc-1",
+        organizationId: "org-1",
+        serviceType: "cafe",
+        label: "Cafe",
+        baseUrl: "https://gp.tampiloka.site",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      RoleAssignmentSchema.safeParse({
+        id: "ra-1",
+        userId: "u-1",
+        organizationId: "org-1",
+        role: "cashier",
+      }).success,
+    ).toBe(false);
+
+    expect(TampilokaJwtClaimsSchema.safeParse({ sub: "u-1" }).success).toBe(false);
+    expect(
+      TampilokaJwtClaimsSchema.safeParse({ sub: "u-1", exp: 1_900_000_000 }).success,
+    ).toBe(true);
+  });
+
+  it("validates PNG and JPEG screenshots with single-pass whitespace-tolerant base64", () => {
+    // 8-byte PNG signature + 4-byte length + IHDR
+    const pngBase64 = "iVBORw0K\nGgoAAAANSUhEUg==";
+    expect(
+      WorkspaceFeedbackInputSchema.safeParse({
+        source: "web",
+        message: "Bug report",
+        screenshot: { mimeType: "image/png", dataBase64: pngBase64 },
+      }).success,
+    ).toBe(true);
+
+    // JPEG header FF D8 FF ... FF D9 (12 bytes -> 16 base64 chars)
+    const jpegBase64 = "/9j/AAAAAAAAAAD/"; // ends with 0x00 0xFF (invalid)
+    expect(
+      WorkspaceFeedbackInputSchema.safeParse({
+        source: "web",
+        message: "Bug report",
+        screenshot: { mimeType: "image/jpeg", dataBase64: jpegBase64 },
+      }).success,
+    ).toBe(false);
+
+    // 12 bytes: FF D8 FF E0 00 10 4A 46 49 46 FF D9 -> "/9j/4AAQSkZJRv/Z"
+    const validJpegBase64 = "/9j/4AAQSkZJRv/Z";
+    expect(
+      WorkspaceFeedbackInputSchema.safeParse({
+        source: "mobile",
+        message: "Bug report",
+        screenshot: { mimeType: "image/jpeg", dataBase64: validJpegBase64 },
+      }).success,
+    ).toBe(true);
   });
 });
