@@ -20,6 +20,7 @@ export interface CreateIdentityAuthOptions {
   consentPage?: string;
   quiet?: boolean;
   cloudflareIngress?: boolean;
+  rateLimitEnabled?: boolean;
   qaMailbox?: QaMailbox;
   resendApiKey?: string;
   emailFrom?: string;
@@ -83,6 +84,8 @@ export function createIdentityAuth(options: CreateIdentityAuthOptions) {
     } : {}),
     ...(options.cloudflareIngress && {
       advanced: { ipAddress: { ipAddressHeaders: [CLOUDFLARE_CLIENT_IP_HEADER] } },
+    }),
+    ...((options.rateLimitEnabled ?? options.cloudflareIngress) && {
       rateLimit: { enabled: true },
     }),
     trustedOrigins: (options.trustedOrigins ?? []).filter((origin) => !isNativeOrigin(origin)),

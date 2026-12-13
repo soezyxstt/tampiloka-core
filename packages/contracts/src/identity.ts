@@ -39,7 +39,7 @@ export const OrganizationSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
   logoUrl: z.string().url().nullable().optional(),
-  status: EntityStatusSchema.default("active"),
+  status: EntityStatusSchema,
   createdAt: z.string(),
 });
 export type Organization = z.infer<typeof OrganizationSchema>;
@@ -50,7 +50,7 @@ export const OutletSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
   timezone: z.string().default("Asia/Jakarta"),
-  status: EntityStatusSchema.default("active"),
+  status: EntityStatusSchema,
 });
 export type Outlet = z.infer<typeof OutletSchema>;
 
@@ -60,7 +60,7 @@ export const ServiceInstanceSchema = z.object({
   serviceType: ServiceTypeSchema,
   label: z.string().min(1),
   baseUrl: z.string().url(),
-  status: EntityStatusSchema.default("active"),
+  status: EntityStatusSchema,
   metadata: z.record(z.unknown()).default({}),
 });
 export type ServiceInstance = z.infer<typeof ServiceInstanceSchema>;
@@ -73,7 +73,7 @@ export const RoleAssignmentSchema = z.object({
   serviceInstanceId: z.string().nullable().default(null),
   role: TampilokaRoleSchema,
   permissions: z.array(z.string()).default([]),
-  revokedAt: z.string().nullable().default(null),
+  revokedAt: z.string().nullable(),
 });
 export type RoleAssignment = z.infer<typeof RoleAssignmentSchema>;
 

@@ -1,7 +1,9 @@
-import type { HTMLAttributes } from "react";
+"use client";
+
+import { memo, type HTMLAttributes } from "react";
 import { cn } from "../cn.js";
 
-export function Badge({
+export const Badge = memo(function Badge({
   className,
   ...props
 }: HTMLAttributes<HTMLSpanElement>) {
@@ -14,7 +16,8 @@ export function Badge({
       {...props}
     />
   );
-}
+});
+Badge.displayName = "Badge";
 
 export interface WorkspaceCardProps {
   initials: string;
@@ -25,7 +28,7 @@ export interface WorkspaceCardProps {
   className?: string;
 }
 
-export function WorkspaceCard({
+export const WorkspaceCard = memo(function WorkspaceCard({
   initials,
   name,
   subtitle,
@@ -54,4 +57,5 @@ export function WorkspaceCard({
       <Badge>{roleLabel}</Badge>
     </button>
   );
-}
+});
+WorkspaceCard.displayName = "WorkspaceCard";

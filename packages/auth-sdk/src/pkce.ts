@@ -1,15 +1,56 @@
+import {
+  OAuthTokenResponseSchema,
+  type OAuthTokenResponse,
+} from "@tampiloka/contracts";
+import { composeFetchSignal } from "./fetch-signal.js";
+
+export type { OAuthTokenResponse };
+
+const BASE64URL_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_ERROR_BODY_LENGTH = 512;
+
 function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) {
-    binary += String.fromCharCode(b);
+  let out = "";
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const triplet = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out +=
+      BASE64URL_ALPHABET[(triplet >> 18) & 0x3f]! +
+      BASE64URL_ALPHABET[(triplet >> 12) & 0x3f]! +
+      BASE64URL_ALPHABET[(triplet >> 6) & 0x3f]! +
+      BASE64URL_ALPHABET[triplet & 0x3f]!;
   }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const remaining = bytes.length - i;
+  if (remaining === 1) {
+    const b0 = bytes[i]!;
+    out +=
+      BASE64URL_ALPHABET[(b0 >> 2) & 0x3f]! +
+      BASE64URL_ALPHABET[(b0 << 4) & 0x3f]!;
+  } else if (remaining === 2) {
+    const b0 = bytes[i]!;
+    const b1 = bytes[i + 1]!;
+    out +=
+      BASE64URL_ALPHABET[(b0 >> 2) & 0x3f]! +
+      BASE64URL_ALPHABET[((b0 << 4) | (b1 >> 4)) & 0x3f]! +
+      BASE64URL_ALPHABET[(b1 << 2) & 0x3f]!;
+  }
+  return out;
 }
 
-export function generateCodeVerifier(byteLength = 32): string {
+function randomBase64Url(byteLength: number): string {
   const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
   return base64UrlEncode(bytes);
+}
+
+export function generateCodeVerifier(byteLength = 32): string {
+  if (!Number.isInteger(byteLength) || byteLength < 32 || byteLength > 96) {
+    throw new RangeError(
+      "PKCE code verifier byteLength must be an integer between 32 and 96",
+    );
+  }
+  return randomBase64Url(byteLength);
 }
 
 export async function generateCodeChallenge(verifier: string): Promise<string> {
@@ -19,7 +60,7 @@ export async function generateCodeChallenge(verifier: string): Promise<string> {
 }
 
 export function generateOAuthState(): string {
-  return generateCodeVerifier(24);
+  return randomBase64Url(24);
 }
 
 export interface BuildAuthorizeUrlOptions {
@@ -71,15 +112,8 @@ export interface ExchangeCodeOptions {
   codeVerifier: string;
   resource?: string;
   fetchImpl?: typeof fetch;
-}
-
-export interface OAuthTokenResponse {
-  access_token: string;
-  token_type: string;
-  expires_in?: number;
-  refresh_token?: string;
-  id_token?: string;
-  scope?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export async function exchangeAuthorizationCode(
@@ -105,14 +139,16 @@ export async function exchangeAuthorizationCode(
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString(),
+    signal: composeFetchSignal(options.signal, options.timeoutMs),
   });
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
+    const rawErrText = await res.text().catch(() => "");
+    const errSnippet = rawErrText.slice(0, MAX_ERROR_BODY_LENGTH);
     throw new Error(
-      `OAuth token exchange failed (${res.status}): ${errText || res.statusText}`,
+      `OAuth token exchange failed (${res.status}): ${errSnippet || res.statusText}`,
     );
   }
 
-  return (await res.json()) as OAuthTokenResponse;
+  return OAuthTokenResponseSchema.parse(await res.json());
 }

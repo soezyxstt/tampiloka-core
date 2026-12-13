@@ -8,6 +8,7 @@ import {
 import type { AdminGuard, AdminRoutes } from "./internal-admin.js";
 import { readInput } from "./request.js";
 import { findOrganization, findOutlet } from "./workspace-directory.js";
+import { invalidateWorkspaceFeaturesCache } from "./workspace-features.js";
 
 const entitlementInput = z.object({
   outletId: z.string().min(1).nullable(),
@@ -60,6 +61,7 @@ export function registerAdminFeatures(app: AdminRoutes, db: IdentityDb, requireG
         set: { enabled, updatedAt },
       });
     }
+    invalidateWorkspaceFeaturesCache(db, orgId);
     return c.json({ updated: true });
   });
 

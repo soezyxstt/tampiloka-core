@@ -64,17 +64,24 @@ export const account = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   },
-  (t) => [index("account_user_id_idx").on(t.userId)],
+  (t) => [
+    index("account_user_id_idx").on(t.userId),
+    index("account_provider_account_idx").on(t.providerId, t.accountId),
+  ],
 );
 
-export const verification = sqliteTable("verification", {
-  id: text("id").primaryKey(),
-  identifier: text("identifier").notNull(),
-  value: text("value").notNull(),
-  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
-});
+export const verification = sqliteTable(
+  "verification",
+  {
+    id: text("id").primaryKey(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
+  },
+  (t) => [index("verification_identifier_idx").on(t.identifier)],
+);
 
 export const jwks = sqliteTable("jwks", {
   id: text("id").primaryKey(),
@@ -423,37 +430,56 @@ export const invitations = sqliteTable(
     revokedAt: text("revoked_at"),
     createdAt: text("created_at").notNull(),
   },
-  (t) => [index("invitations_email_idx").on(t.email)],
+  (t) => [
+    index("invitations_email_idx").on(t.email),
+    index("invitations_org_pending_idx").on(t.organizationId, t.acceptedAt, t.revokedAt, t.expiresAt),
+  ],
 );
 
-export const nativePushDevices = sqliteTable("native_push_devices", {
-  installationId: text("installation_id").primaryKey(),
-  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
-  orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
-  outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
-  serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
-  provider: text("provider", { enum: ["fcm", "apns"] }).notNull(),
-  token: text("token").notNull().unique(),
-  expiresAt: integer("expires_at").notNull(),
-});
+export const nativePushDevices = sqliteTable(
+  "native_push_devices",
+  {
+    installationId: text("installation_id").primaryKey(),
+    userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+    orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
+    serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
+    provider: text("provider", { enum: ["fcm", "apns"] }).notNull(),
+    token: text("token").notNull().unique(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (t) => [index("native_push_devices_scope_idx").on(t.orgId, t.outletId, t.serviceId, t.expiresAt)],
+);
 
-export const nativeOrderNotices = sqliteTable("native_order_notices", {
-  cursor: integer("cursor").primaryKey({ autoIncrement: true }),
-  eventId: text("event_id").notNull().unique(),
-  orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
-  outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
-  serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
-  createdAt: integer("created_at").notNull(),
-});
+export const nativeOrderNotices = sqliteTable(
+  "native_order_notices",
+  {
+    cursor: integer("cursor").primaryKey({ autoIncrement: true }),
+    eventId: text("event_id").notNull().unique(),
+    orgId: text("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    outletId: text("outlet_id").notNull().references(() => outlets.id, { onDelete: "cascade" }),
+    serviceId: text("service_id").notNull().references(() => serviceInstances.id, { onDelete: "cascade" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("native_order_notices_scope_idx").on(t.orgId, t.outletId, t.serviceId, t.cursor)],
+);
 
-export const nativePushDeliveries = sqliteTable("native_push_deliveries", {
-  id: text("id").primaryKey(),
-  eventId: text("event_id").notNull().references(() => nativeOrderNotices.eventId, { onDelete: "cascade" }),
-  installationId: text("installation_id").notNull().references(() => nativePushDevices.installationId, { onDelete: "cascade" }),
-  availableAt: integer("available_at").notNull(),
-  attempts: integer("attempts").notNull().default(0),
-  doneAt: integer("done_at"),
-});
+export const nativePushDeliveries = sqliteTable(
+  "native_push_deliveries",
+  {
+    id: text("id").primaryKey(),
+    eventId: text("event_id").notNull().references(() => nativeOrderNotices.eventId, { onDelete: "cascade" }),
+    installationId: text("installation_id").notNull().references(() => nativePushDevices.installationId, { onDelete: "cascade" }),
+    availableAt: integer("available_at").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    doneAt: integer("done_at"),
+  },
+  (t) => [
+    index("native_push_deliveries_pending_idx").on(t.doneAt, t.availableAt),
+    index("native_push_deliveries_event_idx").on(t.eventId),
+    index("native_push_deliveries_installation_idx").on(t.installationId),
+  ],
+);
 
 export const internalAdminGrants = sqliteTable(
   "internal_admin_grants",

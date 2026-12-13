@@ -6,6 +6,9 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
+const TAR_TIMEOUT_MS = 15_000;
+const NPM_CONFIG_TIMEOUT_MS = 15_000;
+const NPM_PUBLISH_TIMEOUT_MS = 120_000;
 
 function registryUrl(value) {
   const url = new URL(value);
@@ -22,7 +25,10 @@ function registryUrl(value) {
 
 async function readArchive(file, registry) {
   file = resolve(file);
-  const { stdout } = await run("tar", ["-xOf", file, "package/package.json"]);
+  const { stdout } = await run("tar", ["-xOf", file, "package/package.json"], {
+    timeout: TAR_TIMEOUT_MS,
+    killSignal: "SIGTERM",
+  });
   const manifest = JSON.parse(stdout);
   const { name, version } = manifest;
   if (
@@ -86,7 +92,12 @@ export async function publishArchives(registryValue, files, env = process.env) {
   }
 
   const cwd = dirname(archives[0].file);
-  const { stdout } = await run("npm", ["config", "get", "@tampiloka:registry", "--logs-max=0"], { cwd, env });
+  const { stdout } = await run("npm", ["config", "get", "@tampiloka:registry", "--logs-max=0"], {
+    cwd,
+    env,
+    timeout: NPM_CONFIG_TIMEOUT_MS,
+    killSignal: "SIGTERM",
+  });
   const scopedRegistry = stdout.trim();
   if (scopedRegistry !== "undefined" && registryUrl(scopedRegistry).href !== registry.href) {
     throw new Error("The npm scope is configured for a different registry.");
@@ -100,7 +111,12 @@ export async function publishArchives(registryValue, files, env = process.env) {
   for (const archive of pending) {
     await run("npm", [
       "publish", archive.file, "--registry", registry.href, "--ignore-scripts", "--logs-max=0", "--fetch-retries=0",
-    ], { cwd, env }).catch(() => {
+    ], {
+      cwd,
+      env,
+      timeout: NPM_PUBLISH_TIMEOUT_MS,
+      killSignal: "SIGTERM",
+    }).catch(() => {
       throw new Error(`Registry publish failed for ${archive.spec}. A retry will verify the uploaded versions first.`);
     });
     process.stdout.write(`Published ${archive.spec}\n`);

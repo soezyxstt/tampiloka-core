@@ -1,5 +1,33 @@
 export type TampilokaPlatform = "web" | "capacitor" | "tauri";
 
+export type NativeBridgeErrorCode =
+  | "BRIDGE_UNAVAILABLE"
+  | "PRINTER_FAILED"
+  | "SCANNER_FAILED"
+  | "NOTIFICATION_FAILED"
+  | "AUTH_BROWSER_FAILED"
+  | "SECURE_STORAGE_UNAVAILABLE";
+
+export class NativeBridgeError extends Error {
+  readonly code: NativeBridgeErrorCode;
+  override readonly cause?: unknown;
+
+  constructor(code: NativeBridgeErrorCode, message?: string, cause?: unknown) {
+    super(message ?? code);
+    this.name = "NativeBridgeError";
+    this.code = code;
+    this.cause = cause;
+  }
+}
+
+export interface BridgeFallbackOptions {
+  /**
+   * Explicitly opt in to falling back to the web bridge implementation when
+   * the native plugin is unavailable or fails. Defaults to `false`.
+   */
+  allowWebFallback?: boolean;
+}
+
 export interface SecureStorageBridge {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
@@ -14,7 +42,10 @@ export interface ReceiptPrintPayload {
 }
 
 export interface PrinterBridge {
-  printReceipt(payload: ReceiptPrintPayload): Promise<void>;
+  printReceipt(
+    payload: ReceiptPrintPayload,
+    options?: BridgeFallbackOptions,
+  ): Promise<void>;
 }
 
 export interface NotificationPayload {
@@ -24,7 +55,10 @@ export interface NotificationPayload {
 }
 
 export interface NotificationBridge {
-  notify(payload: NotificationPayload): Promise<void>;
+  notify(
+    payload: NotificationPayload,
+    options?: BridgeFallbackOptions,
+  ): Promise<void>;
 }
 
 export interface AuthBrowserBridge {
@@ -33,7 +67,7 @@ export interface AuthBrowserBridge {
 }
 
 export interface ScannerBridge {
-  scanBarcode(): Promise<string | null>;
+  scanBarcode(options?: BridgeFallbackOptions): Promise<string | null>;
 }
 
 export interface NativeBridge {

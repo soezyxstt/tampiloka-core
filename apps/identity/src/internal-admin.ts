@@ -48,7 +48,11 @@ export function createInternalAdmin(options: {
 
     const grants = await db.select({ capability: internalAdminGrants.capability })
       .from(internalAdminGrants).where(eq(internalAdminGrants.userId, identity.user.id));
-    const capabilities = InternalAdminCapabilitySchema.array().parse(grants.map((grant) => grant.capability));
+    const capabilities: InternalAdminCapability[] = [];
+    for (const grant of grants) {
+      const parsed = InternalAdminCapabilitySchema.safeParse(grant.capability);
+      if (parsed.success) capabilities.push(parsed.data);
+    }
     if (capabilities.length === 0) return c.json({ error: "FORBIDDEN" }, 403);
     c.set("actorId", identity.user.id);
     c.set("actor", identity.user);

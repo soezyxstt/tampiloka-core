@@ -9,10 +9,20 @@ export const TampilokaJwtClaimsSchema = z.object({
   sid: z.string().optional(),
   iss: z.string().optional(),
   aud: z.union([z.string(), z.array(z.string())]).optional(),
-  exp: z.number().optional(),
-  iat: z.number().optional(),
+  exp: z.number().finite(),
+  iat: z.number().finite().optional(),
 });
 export type TampilokaJwtClaims = z.infer<typeof TampilokaJwtClaimsSchema>;
+
+export const OAuthTokenResponseSchema = z.object({
+  access_token: z.string().min(1),
+  token_type: z.string().min(1).default("Bearer"),
+  expires_in: z.number().finite().nonnegative().optional(),
+  refresh_token: z.string().min(1).optional(),
+  id_token: z.string().min(1).optional(),
+  scope: z.string().optional(),
+});
+export type OAuthTokenResponse = z.infer<typeof OAuthTokenResponseSchema>;
 
 export const AccessIntrospectRequestSchema = z.object({
   userId: z.string().min(1),

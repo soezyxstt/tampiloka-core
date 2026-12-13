@@ -8,8 +8,15 @@ import type { IdentityDb } from "./db/index.js";
 import { clientLandings, organizations, outletGeofences, outlets, serviceDomains, serviceInstances } from "./db/schema.js";
 import type { AdminGuard, AdminRoutes } from "./internal-admin.js";
 import { readInput } from "./request.js";
-import { serviceHostname, serviceHostnameIsClaimed } from "./service-hosts.js";
+import {
+  claimServiceDomain,
+  isLoopbackHostname,
+  ServiceHostnameConflictError,
+  serviceHostname,
+  serviceHostnameIsClaimed,
+} from "./service-hosts.js";
 import { findOrganization, findOutlet, findService, generateIdentityId } from "./workspace-directory.js";
+import { invalidateWorkspaceFeaturesCache } from "./workspace-features.js";
 
 const updateOrganization = CreateOrganizationInputSchema.pick({ name: true })
   .extend({ status: EntityStatusSchema }).partial();
@@ -130,6 +137,7 @@ export function registerAdminDirectory(
       await db.insert(outletGeofences).values({ outletId, ...input.data })
         .onConflictDoUpdate({ target: outletGeofences.outletId, set: input.data });
     }
+    invalidateWorkspaceFeaturesCache(db, c.req.param("orgId"));
     return c.json({ geofence: input.data });
   });
 
@@ -141,15 +149,25 @@ export function registerAdminDirectory(
     if (!hostname || !trustServiceUrl(input.data.baseUrl)) return c.json({ error: "UNTRUSTED_SERVICE_ORIGIN" }, 400);
     if (!await findOrganization(db, orgId)) return c.json({ error: "NOT_FOUND" }, 404);
     const id = generateIdentityId("svc");
-    const row = await db.transaction(async (tx) => {
-      if (await serviceHostnameIsClaimed(tx, hostname, id)) return;
-      const [created] = await tx.insert(serviceInstances).values({
-        id, organizationId: orgId, serviceType: input.data.serviceType,
-        label: input.data.label, baseUrl: input.data.baseUrl, metadataJson: JSON.stringify(input.data.metadata ?? {}),
-        createdAt: new Date().toISOString(),
-      }).returning();
-      return created;
-    });
+    const now = new Date().toISOString();
+    let row: typeof serviceInstances.$inferSelect | undefined;
+    try {
+      row = await db.transaction(async (tx) => {
+        if (await serviceHostnameIsClaimed(tx, hostname, id)) return;
+        const [created] = await tx.insert(serviceInstances).values({
+          id, organizationId: orgId, serviceType: input.data.serviceType,
+          label: input.data.label, baseUrl: input.data.baseUrl, metadataJson: JSON.stringify(input.data.metadata ?? {}),
+          createdAt: now,
+        }).returning();
+        await claimServiceDomain(tx, hostname, id, now);
+        return created;
+      });
+    } catch (error) {
+      if (error instanceof ServiceHostnameConflictError) {
+        return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
+      }
+      throw error;
+    }
     if (!row) return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
     return c.json({ service: row }, 201);
   });
@@ -163,23 +181,46 @@ export function registerAdminDirectory(
     }
     const orgId = c.req.param("orgId");
     const serviceId = c.req.param("serviceId");
-    const result = await db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(serviceInstances).where(and(
-        eq(serviceInstances.organizationId, orgId), eq(serviceInstances.id, serviceId),
-      ));
-      if (!existing) return { error: "NOT_FOUND" as const, status: 404 as const };
-      if (hostname && input.data.baseUrl !== existing.baseUrl) {
-        const [managed] = await tx.select({ projectId: clientLandings.projectId })
-          .from(clientLandings).where(eq(clientLandings.serviceId, serviceId));
-        if (managed) return { error: "MANAGED_SERVICE_ORIGIN" as const, status: 409 as const };
-        if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) {
-          return { error: "SERVICE_HOSTNAME_IN_USE" as const, status: 409 as const };
+    const now = new Date().toISOString();
+    let result:
+      | { error: "NOT_FOUND"; status: 404 }
+      | { error: "MANAGED_SERVICE_ORIGIN" | "SERVICE_HOSTNAME_IN_USE"; status: 409 }
+      | { row: typeof serviceInstances.$inferSelect; error?: undefined };
+    try {
+      result = await db.transaction(async (tx) => {
+        const [existing] = await tx.select().from(serviceInstances).where(and(
+          eq(serviceInstances.organizationId, orgId), eq(serviceInstances.id, serviceId),
+        ));
+        if (!existing) return { error: "NOT_FOUND" as const, status: 404 as const };
+        const oldHostname = serviceHostname(existing.baseUrl, true);
+        const hostnameChanged = Boolean(hostname && input.data.baseUrl !== existing.baseUrl);
+        if (hostnameChanged && hostname) {
+          const [managed] = await tx.select({ projectId: clientLandings.projectId })
+            .from(clientLandings).where(eq(clientLandings.serviceId, serviceId));
+          if (managed) return { error: "MANAGED_SERVICE_ORIGIN" as const, status: 409 as const };
+          if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) {
+            return { error: "SERVICE_HOSTNAME_IN_USE" as const, status: 409 as const };
+          }
         }
+        const [row] = await tx.update(serviceInstances).set(input.data)
+          .where(eq(serviceInstances.id, serviceId)).returning();
+        if (hostnameChanged && hostname) {
+          await claimServiceDomain(tx, hostname, serviceId, now);
+          if (oldHostname && oldHostname !== hostname && !isLoopbackHostname(oldHostname)) {
+            await tx.delete(serviceDomains).where(and(
+              eq(serviceDomains.serviceInstanceId, serviceId),
+              eq(serviceDomains.hostname, oldHostname),
+            ));
+          }
+        }
+        return { row };
+      });
+    } catch (error) {
+      if (error instanceof ServiceHostnameConflictError) {
+        return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
       }
-      const [row] = await tx.update(serviceInstances).set(input.data)
-        .where(eq(serviceInstances.id, serviceId)).returning();
-      return { row };
-    });
+      throw error;
+    }
     if (result.error) return c.json({ error: result.error }, result.status);
     return c.json({ service: result.row });
   });

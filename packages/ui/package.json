@@ -2,12 +2,27 @@
   "name": "@tampiloka/ui",
   "version": "0.1.0",
   "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./cn": {
+      "types": "./dist/cn.d.ts",
+      "import": "./dist/cn.js"
+    },
+    "./button": {
+      "types": "./dist/components/button.d.ts",
+      "import": "./dist/components/button.js"
+    },
+    "./workspace-card": {
+      "types": "./dist/components/workspace-card.d.ts",
+      "import": "./dist/components/workspace-card.js"
     },
     "./tokens.css": "./src/tokens.css"
   },

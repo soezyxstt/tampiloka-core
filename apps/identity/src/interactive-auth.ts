@@ -21,6 +21,7 @@ export interface InteractiveAuthOptions {
   googleEnabled: boolean;
   consentPage?: string;
   clientIp?: string | null;
+  trustCloudflareClientIp?: boolean;
   /**
    * Sign-in destination used by the password-reset pages when the
    * staging-only interactive sign-in pages are not mounted (production).
@@ -39,6 +40,7 @@ export interface InteractiveAuthOptions {
 
 export interface PasswordResetPagesOptions {
   clientIp?: string | null;
+  trustCloudflareClientIp?: boolean;
   loginPage?: string;
 }
 
@@ -47,6 +49,7 @@ interface IdentityPagesOptions {
   googleEnabled?: boolean;
   consentPage?: string;
   clientIp?: string | null;
+  trustCloudflareClientIp?: boolean;
   loginPage?: string;
   includeSignInAndConsent?: boolean;
 }
@@ -55,12 +58,14 @@ function createIdentityPages(
   auth: IdentityAuth,
   portal: PortalConfig,
   db: IdentityDb | null,
-  { secret = "", googleEnabled = false, consentPage = "/consent", clientIp, loginPage, includeSignInAndConsent }: IdentityPagesOptions,
+  { secret = "", googleEnabled = false, consentPage = "/consent", clientIp, trustCloudflareClientIp = false, loginPage, includeSignInAndConsent }: IdentityPagesOptions,
 ) {
   const includeSignInAndConsentPages = includeSignInAndConsent ?? portal.deployCli;
   const app = new Hono();
   const portalStart = new URL("/auth/start", portal.redirectUri).href;
   const consentDestination = new URL(consentPage, portal.issuer).href;
+  const resolveClientIp = (c: Context): string | null =>
+    clientIp ?? (trustCloudflareClientIp ? c.req.header(CLOUDFLARE_CLIENT_IP_HEADER) ?? null : null);
 
   // Staging (deployCli): return to the same-origin interactive sign-in page,
   // preserving the signed OAuth query so the CLI flow can continue.
@@ -222,7 +227,8 @@ function createIdentityPages(
       });
       const cookie = c.req.header("cookie");
       if (cookie) headers.set("Cookie", cookie);
-      if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
+      const resolvedClientIp = resolveClientIp(c);
+      if (resolvedClientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, resolvedClientIp);
       const result = await auth.handler(new Request(portal.issuer + "/api/auth" + endpoint, {
         method: "POST", headers, body: JSON.stringify({ ...input, oauth_query: query.toString() }),
       }));
@@ -261,7 +267,8 @@ function createIdentityPages(
         const headers = new Headers({
           origin: portal.issuer, "Content-Type": "application/json", Accept: "application/json",
         });
-        if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
+        const resolvedClientIp = resolveClientIp(c);
+        if (resolvedClientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, resolvedClientIp);
         await auth.handler(new Request(portal.issuer + "/api/auth/request-password-reset", {
           method: "POST",
           headers,
@@ -301,7 +308,8 @@ function createIdentityPages(
       });
       const cookie = c.req.header("cookie");
       if (cookie) headers.set("Cookie", cookie);
-      if (clientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, clientIp);
+      const resolvedClientIp = resolveClientIp(c);
+      if (resolvedClientIp) headers.set(CLOUDFLARE_CLIENT_IP_HEADER, resolvedClientIp);
       const result = await auth.handler(new Request(portal.issuer + "/api/auth/reset-password", {
         method: "POST",
         headers,

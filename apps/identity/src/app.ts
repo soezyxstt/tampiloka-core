@@ -2,8 +2,8 @@ import { Hono } from "hono";
 import { createInteractiveAuthPages, createPasswordResetPages, type InteractiveAuthOptions } from "./interactive-auth.js";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   oauthProviderAuthServerMetadata,
   oauthProviderOpenIdConfigMetadata,
@@ -43,7 +43,12 @@ import {
 } from "./client-landings.js";
 import type { IdentityDb } from "./db/index.js";
 import { createInternalAdmin } from "./internal-admin.js";
-import { serviceHostname, serviceHostnameIsClaimed } from "./service-hosts.js";
+import {
+  claimServiceDomain,
+  ServiceHostnameConflictError,
+  serviceHostname,
+  serviceHostnameIsClaimed,
+} from "./service-hosts.js";
 import { isTrustedWriteOrigin, readInput } from "./request.js";
 import { generateIdentityId as generateId, isActiveWorkspaceScope } from "./workspace-directory.js";
 import { getWorkspaceFeatures } from "./workspace-features.js";
@@ -89,6 +94,8 @@ export interface CreateIdentityAppOptions {
   nativeDelivery?: NativeDeliveryOptions;
   /** Require verified email before accepting invitations (defaults to true). */
   requireVerifiedEmailForInvites?: boolean;
+  /** Optional in-isolate TTL (ms) for `/ready` probe caching (0 disables caching). */
+  readyCacheTtlMs?: number;
 }
 
 function isNativeTokenRoute(path: string): boolean {
@@ -161,23 +168,37 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   const { db, auth } = options;
   const requireVerifiedEmailForInvites =
     options.requireVerifiedEmailForInvites ?? true;
+  const readyCacheTtlMs = options.readyCacheTtlMs ?? 0;
   const app = new Hono();
-  if (options.interactiveAuth || options.portal) {
-    app.onError((_error, c) => c.json({ error: "INTERNAL_SERVER_ERROR" }, 500));
-  }
+  app.onError((error, c) => {
+    const rawStatus = (error as unknown as { status?: unknown })?.status;
+    const status = typeof rawStatus === "number" ? rawStatus : 500;
+    if (status === 413) {
+      return c.json({ error: "PAYLOAD_TOO_LARGE" }, 413);
+    }
+    console.error("IDENTITY_UNHANDLED_ERROR", {
+      method: c.req.method,
+      path: c.req.path,
+      name: error instanceof Error ? error.name : "Error",
+    });
+    return c.json({ error: "INTERNAL_SERVER_ERROR" }, 500);
+  });
+
+  const v1JsonBodyLimit = bodyLimit({
+    maxSize: 32_768,
+    onError: (c) => c.json({ error: "PAYLOAD_TOO_LARGE" }, 413),
+  });
 
   const nativeCors = cors({
     origin: (origin) => isNativeOrigin(origin) ? origin : "",
     allowHeaders: ["Content-Type", "Authorization"],
     allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
   });
+  const allowedWebOrigins = options.trustedOrigins ?? [];
   const webCors = cors({
       origin: (origin) => {
-        if (!origin) return origin;
-        if (!options.trustedOrigins) {
-          return origin;
-        }
-        return options.trustedOrigins.includes(origin) ? origin : "";
+        if (!origin) return "";
+        return allowedWebOrigins.includes(origin) ? origin : "";
       },
       credentials: true,
       allowHeaders: [
@@ -210,18 +231,55 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     c.json({ ok: true, service: "tampiloka-identity" }),
   );
 
+  let readyCache: { ok: boolean; expiresAt: number } | null = null;
+  let readyInFlight: Promise<boolean> | null = null;
+
+  async function checkReady(): Promise<boolean> {
+    const now = Date.now();
+    if (readyCacheTtlMs > 0 && readyCache && readyCache.expiresAt > now) {
+      return readyCache.ok;
+    }
+    if (!readyInFlight) {
+      readyInFlight = (async () => {
+        try {
+          if (options.portal) {
+            return await isPortalReady(db, options.portal);
+          }
+          const row = await db.get<{ ready: number }>(sql`SELECT 1 AS ready`);
+          return row?.ready === 1;
+        } catch {
+          return false;
+        }
+      })().finally(() => {
+        readyInFlight = null;
+      });
+    }
+    const ok = await readyInFlight;
+    if (readyCacheTtlMs > 0) {
+      readyCache = { ok, expiresAt: Date.now() + readyCacheTtlMs };
+    }
+    return ok;
+  }
+
   app.get("/ready", async (c) => {
     c.header("Cache-Control", "no-store");
     if (options.workerVersion) c.header("X-Tampiloka-Worker-Version", options.workerVersion);
-    try {
-      if (options.portal && await isPortalReady(db, options.portal)) {
-        return c.json({ ok: true, service: "tampiloka-identity" });
-      }
-    } catch {
-      // Readiness exposes status only, including when the database is unavailable.
+    if (await checkReady()) {
+      return c.json({ ok: true, service: "tampiloka-identity" });
     }
     return c.json({ ok: false, service: "tampiloka-identity" }, 503);
   });
+
+  function withJwksCacheControl(response: Response): Response {
+    if (!response.ok) return response;
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "public, max-age=300");
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
 
   const openIdMetadata = oauthProviderOpenIdConfigMetadata(auth);
   const oauthMetadata = oauthProviderAuthServerMetadata(auth);
@@ -236,7 +294,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       method: "GET",
       headers: c.req.raw.headers,
     });
-    return auth.handler(req);
+    return withJwksCacheControl(await auth.handler(req));
   });
 
   if (options.portal && options.interactiveAuth) {
@@ -254,14 +312,70 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   }
 
   // Better Auth endpoints (sign-in, sign-up, session, OAuth 2.1, JWKS)
-  app.all("/api/auth/*", (c) => {
-    if (!isNativeOrigin(c.req.header("Origin"))) return auth.handler(c.req.raw);
+  app.all("/api/auth/*", async (c) => {
+    const isJwksGet = c.req.method === "GET" && c.req.path === "/api/auth/jwks";
+    if (!isNativeOrigin(c.req.header("Origin"))) {
+      const response = await auth.handler(c.req.raw);
+      return isJwksGet ? withJwksCacheControl(response) : response;
+    }
     // Native token/revoke requests use public-client PKCE credentials. The
     // exact Origin and absence of cookies were checked before this handler.
     const headers = new Headers(c.req.raw.headers);
     headers.delete("Origin");
-    return auth.handler(new Request(c.req.raw, { headers }));
+    const response = await auth.handler(new Request(c.req.raw, { headers }));
+    return isJwksGet ? withJwksCacheControl(response) : response;
   });
+
+  const JWKS_CACHE_TTL_MS = 120_000;
+  const JWKS_UNKNOWN_KID_REFRESH_COOLDOWN_MS = 5_000;
+  type CachedJwks = {
+    localJwkSet: ReturnType<typeof createLocalJWKSet>;
+    kids: Set<string>;
+    fetchedAt: number;
+  };
+  let cachedJwks: CachedJwks | null = null;
+  let jwksInFlight: Promise<CachedJwks | null> | null = null;
+
+  async function fetchJwks(reqUrl: string): Promise<CachedJwks | null> {
+    if (!jwksInFlight) {
+      jwksInFlight = (async () => {
+        const jwksUrl = new URL("/api/auth/jwks", reqUrl);
+        const jwksRes = await auth.handler(
+          new Request(jwksUrl.toString(), { method: "GET" }),
+        );
+        if (!jwksRes.ok) return null;
+        const jwks = (await jwksRes.json()) as JSONWebKeySet;
+        const kids = new Set(
+          (jwks.keys ?? [])
+            .map((key) => key.kid)
+            .filter((kid): kid is string => typeof kid === "string" && kid.length > 0),
+        );
+        const entry: CachedJwks = {
+          localJwkSet: createLocalJWKSet(jwks),
+          kids,
+          fetchedAt: Date.now(),
+        };
+        cachedJwks = entry;
+        return entry;
+      })().finally(() => {
+        jwksInFlight = null;
+      });
+    }
+    return jwksInFlight;
+  }
+
+  async function getJwksForToken(reqUrl: string, kid: string | undefined): Promise<CachedJwks | null> {
+    const now = Date.now();
+    if (cachedJwks && now - cachedJwks.fetchedAt < JWKS_CACHE_TTL_MS) {
+      if (!kid || cachedJwks.kids.has(kid)) {
+        return cachedJwks;
+      }
+      if (now - cachedJwks.fetchedAt < JWKS_UNKNOWN_KID_REFRESH_COOLDOWN_MS) {
+        return cachedJwks;
+      }
+    }
+    return fetchJwks(reqUrl);
+  }
 
   /**
    * Authenticates caller via EITHER:
@@ -284,13 +398,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       if (!issuer) return null;
       const token = authHeader.replace(/^Bearer\s+/i, "").trim();
       try {
-        const jwksUrl = new URL("/api/auth/jwks", req.url);
-        const jwksRes = await auth.handler(
-          new Request(jwksUrl.toString(), { method: "GET" }),
-        );
-        if (!jwksRes.ok) return null;
-        const jwks = (await jwksRes.json()) as JSONWebKeySet;
-        const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
+        const header = decodeProtectedHeader(token);
+        const jwksEntry = await getJwksForToken(req.url, header.kid);
+        if (!jwksEntry) return null;
+        const { payload } = await jwtVerify(token, jwksEntry.localJwkSet, {
           issuer,
           audience: issuer,
           typ: "at+jwt",
@@ -301,7 +412,13 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         if (typeof payload.sub !== "string" || !payload.sub) return null;
 
         const [dbUser] = await db
-          .select()
+          .select({
+            id: userTable.id,
+            email: userTable.email,
+            name: userTable.name,
+            image: userTable.image,
+            emailVerified: userTable.emailVerified,
+          })
           .from(userTable)
           .where(eq(userTable.id, payload.sub));
         if (!dbUser) return null;
@@ -359,6 +476,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       ))
       .where(and(
         eq(roleAssignments.userId, userId),
+        isNull(roleAssignments.revokedAt),
         organizationId === undefined ? undefined : eq(roleAssignments.organizationId, organizationId),
       ));
     return rows.map(({ assignment }) => mapRoleRow(assignment));
@@ -525,7 +643,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/organizations
   // -------------------------------------------------------------------------
-  app.post("/v1/organizations", async (c) => {
+  app.post("/v1/organizations", v1JsonBodyLimit, async (c) => {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
@@ -543,8 +661,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
     const orgId = generateId("org");
     const roleId = generateId("role");
 
-    await db.transaction(async (tx) => {
-      await tx.insert(organizations).values({
+    const created = await db.transaction(async (tx) => {
+      const [insertedOrg] = await tx.insert(organizations).values({
         id: orgId,
         slug: parsed.data.slug,
         name: parsed.data.name,
@@ -552,7 +670,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         status: "active",
         createdAt: now,
         updatedAt: now,
-      });
+      }).onConflictDoNothing({ target: organizations.slug }).returning({ id: organizations.id });
+      if (!insertedOrg) return false;
 
       await tx.insert(memberships).values({
         id: generateId("mem"),
@@ -573,7 +692,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         createdAt: now,
         revokedAt: null,
       });
+      return true;
     });
+
+    if (!created) {
+      return c.json({ error: "ORGANIZATION_SLUG_EXISTS" }, 409);
+    }
 
     return c.json(
       {
@@ -592,7 +716,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/organizations/:orgId/outlets
   // -------------------------------------------------------------------------
-  app.post("/v1/organizations/:orgId/outlets", async (c) => {
+  app.post("/v1/organizations/:orgId/outlets", v1JsonBodyLimit, async (c) => {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
@@ -618,7 +742,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const outletId = generateId("out");
-    await db.insert(outlets).values({
+    const [insertedOutlet] = await db.insert(outlets).values({
       id: outletId,
       organizationId: orgId,
       slug: parsed.data.slug,
@@ -626,7 +750,10 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       timezone: parsed.data.timezone,
       status: "active",
       createdAt: now,
-    });
+    }).onConflictDoNothing({ target: [outlets.organizationId, outlets.slug] }).returning({ id: outlets.id });
+    if (!insertedOutlet) {
+      return c.json({ error: "OUTLET_SLUG_EXISTS" }, 409);
+    }
 
     return c.json(
       {
@@ -644,7 +771,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/organizations/:orgId/services (restricted to trusted origins!)
   // -------------------------------------------------------------------------
-  app.post("/v1/organizations/:orgId/services", async (c) => {
+  app.post("/v1/organizations/:orgId/services", v1JsonBodyLimit, async (c) => {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
@@ -682,20 +809,29 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const serviceId = generateId("svc");
-    const registered = await db.transaction(async (tx) => {
-      if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) return false;
-      await tx.insert(serviceInstances).values({
-        id: serviceId,
-        organizationId: orgId,
-        serviceType: parsed.data.serviceType,
-        label: parsed.data.label,
-        baseUrl: parsed.data.baseUrl,
-        status: "active",
-        metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
-        createdAt: now,
+    let registered = false;
+    try {
+      registered = await db.transaction(async (tx) => {
+        if (await serviceHostnameIsClaimed(tx, hostname, serviceId)) return false;
+        await tx.insert(serviceInstances).values({
+          id: serviceId,
+          organizationId: orgId,
+          serviceType: parsed.data.serviceType,
+          label: parsed.data.label,
+          baseUrl: parsed.data.baseUrl,
+          status: "active",
+          metadataJson: JSON.stringify(parsed.data.metadata ?? {}),
+          createdAt: now,
+        });
+        await claimServiceDomain(tx, hostname, serviceId, now);
+        return true;
       });
-      return true;
-    });
+    } catch (error) {
+      if (error instanceof ServiceHostnameConflictError) {
+        return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
+      }
+      throw error;
+    }
     if (!registered) return c.json({ error: "SERVICE_HOSTNAME_IN_USE" }, 409);
 
     return c.json(
@@ -769,7 +905,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/organizations/:orgId/invitations
   // -------------------------------------------------------------------------
-  app.post("/v1/organizations/:orgId/invitations", async (c) => {
+  app.post("/v1/organizations/:orgId/invitations", v1JsonBodyLimit, async (c) => {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
@@ -856,6 +992,21 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         return { error: "MEMBERSHIP_INACTIVE" as const, status: 403 as const };
       }
 
+      const [claimed] = await tx
+        .update(invitations)
+        .set({ acceptedAt: now })
+        .where(
+          and(
+            eq(invitations.id, inv.id),
+            isNull(invitations.acceptedAt),
+            isNull(invitations.revokedAt),
+          ),
+        )
+        .returning({ id: invitations.id });
+      if (!claimed) {
+        return { error: "INVITATION_INVALID" as const, status: 404 as const };
+      }
+
       await tx
         .insert(memberships)
         .values({
@@ -879,11 +1030,6 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
         createdAt: now,
         revokedAt: null,
       });
-
-      await tx
-        .update(invitations)
-        .set({ acceptedAt: now })
-        .where(eq(invitations.id, inv.id));
 
       return {
         ok: true as const,
@@ -910,7 +1056,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/organizations/:orgId/role-assignments
   // -------------------------------------------------------------------------
-  app.post("/v1/organizations/:orgId/role-assignments", async (c) => {
+  app.post("/v1/organizations/:orgId/role-assignments", v1JsonBodyLimit, async (c) => {
     const authCtx = await requireAuthenticatedUser(c.req.raw);
     if (!authCtx) return c.json({ error: "UNAUTHORIZED" }, 401);
 
@@ -946,33 +1092,84 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
 
     const now = new Date().toISOString();
     const roleId = generateId("role");
+    const targetOutletId = parsed.data.outletId ?? null;
+    const targetServiceInstanceId = parsed.data.serviceInstanceId ?? null;
 
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(memberships)
-        .values({
-          id: generateId("mem"),
-          organizationId: orgId,
-          userId: parsed.data.userId,
-          status: "active",
-          createdAt: now,
-        })
-        .onConflictDoNothing();
+    const outcome = await db.transaction(async (tx) => {
+      const [targetUser] = await tx
+        .select({ id: userTable.id })
+        .from(userTable)
+        .where(eq(userTable.id, parsed.data.userId));
+      if (!targetUser) {
+        return { error: "USER_NOT_FOUND" as const, status: 404 as const };
+      }
+
+      const [existingMember] = await tx
+        .select({ status: memberships.status })
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.organizationId, orgId),
+            eq(memberships.userId, parsed.data.userId),
+          ),
+        );
+      if (existingMember && existingMember.status !== "active") {
+        return { error: "MEMBERSHIP_INACTIVE" as const, status: 409 as const };
+      }
+
+      if (!existingMember) {
+        await tx
+          .insert(memberships)
+          .values({
+            id: generateId("mem"),
+            organizationId: orgId,
+            userId: parsed.data.userId,
+            status: "active",
+            createdAt: now,
+          })
+          .onConflictDoNothing();
+      }
+
+      const [existingRole] = await tx
+        .select({ id: roleAssignments.id })
+        .from(roleAssignments)
+        .where(
+          and(
+            eq(roleAssignments.organizationId, orgId),
+            eq(roleAssignments.userId, parsed.data.userId),
+            eq(roleAssignments.role, parsed.data.role),
+            targetOutletId ? eq(roleAssignments.outletId, targetOutletId) : isNull(roleAssignments.outletId),
+            targetServiceInstanceId
+              ? eq(roleAssignments.serviceInstanceId, targetServiceInstanceId)
+              : isNull(roleAssignments.serviceInstanceId),
+            isNull(roleAssignments.revokedAt),
+          ),
+        )
+        .limit(1);
+      if (existingRole) {
+        return { id: existingRole.id, role: parsed.data.role, status: 200 as const };
+      }
 
       await tx.insert(roleAssignments).values({
         id: roleId,
         userId: parsed.data.userId,
         organizationId: orgId,
-        outletId: parsed.data.outletId ?? null,
-        serviceInstanceId: parsed.data.serviceInstanceId ?? null,
+        outletId: targetOutletId,
+        serviceInstanceId: targetServiceInstanceId,
         role: parsed.data.role,
         permissionsJson: JSON.stringify(parsed.data.permissions ?? []),
         createdAt: now,
         revokedAt: null,
       });
+
+      return { id: roleId, role: parsed.data.role, status: 201 as const };
     });
 
-    return c.json({ id: roleId, role: parsed.data.role }, 201);
+    if ("error" in outcome) {
+      return c.json({ error: outcome.error }, outcome.status);
+    }
+
+    return c.json({ id: outcome.id, role: outcome.role }, outcome.status);
   });
 
   // -------------------------------------------------------------------------
@@ -1069,12 +1266,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
   // -------------------------------------------------------------------------
   // POST /v1/access/introspect (service-to-service access & revocation check)
   // -------------------------------------------------------------------------
-  app.post("/v1/access/introspect", async (c) => {
-    if (!options.introspectionApiKey) {
+  app.post("/v1/access/introspect", v1JsonBodyLimit, async (c) => {
+    if (!options.introspectionApiKey || options.introspectionApiKey.length < 32) {
       return c.json({ error: "INTROSPECTION_NOT_CONFIGURED" }, 503);
     }
-    const provided = c.req.header("x-tampiloka-introspect-key");
-    if (provided !== options.introspectionApiKey) {
+    const provided = c.req.header("x-tampiloka-introspect-key") ?? "";
+    if (!await matchesProvisioningKey(options.introspectionApiKey, provided)) {
       return c.json({ error: "UNAUTHORIZED" }, 401);
     }
 
@@ -1088,11 +1285,59 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       );
     }
 
-    // Validate active organization, membership, outlet, and service_instance status
-    const [orgRow] = await db
-      .select()
-      .from(organizations)
-      .where(eq(organizations.id, parsed.data.organizationId));
+    const { organizationId, userId, outletId, serviceInstanceId } = parsed.data;
+
+    // Fetch organization, membership, optional outlet/service, and active role
+    // assignments in a single parallel batch instead of sequential round-trips.
+    const [orgRows, memRows, outletRows, svcRows, roleRows] = await Promise.all([
+      db
+        .select({ status: organizations.status })
+        .from(organizations)
+        .where(eq(organizations.id, organizationId)),
+      db
+        .select({ status: memberships.status })
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.organizationId, organizationId),
+            eq(memberships.userId, userId),
+          ),
+        ),
+      outletId
+        ? db
+            .select({ status: outlets.status })
+            .from(outlets)
+            .where(
+              and(
+                eq(outlets.id, outletId),
+                eq(outlets.organizationId, organizationId),
+              ),
+            )
+        : Promise.resolve([]),
+      serviceInstanceId
+        ? db
+            .select({ status: serviceInstances.status })
+            .from(serviceInstances)
+            .where(
+              and(
+                eq(serviceInstances.id, serviceInstanceId),
+                eq(serviceInstances.organizationId, organizationId),
+              ),
+            )
+        : Promise.resolve([]),
+      db
+        .select()
+        .from(roleAssignments)
+        .where(
+          and(
+            eq(roleAssignments.userId, userId),
+            eq(roleAssignments.organizationId, organizationId),
+            isNull(roleAssignments.revokedAt),
+          ),
+        ),
+    ]);
+
+    const [orgRow] = orgRows;
     if (!orgRow || orgRow.status !== "active") {
       return c.json({
         active: false,
@@ -1102,15 +1347,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       });
     }
 
-    const [memRow] = await db
-      .select()
-      .from(memberships)
-      .where(
-        and(
-          eq(memberships.organizationId, parsed.data.organizationId),
-          eq(memberships.userId, parsed.data.userId),
-        ),
-      );
+    const [memRow] = memRows;
     if (!memRow || memRow.status !== "active") {
       return c.json({
         active: false,
@@ -1120,16 +1357,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       });
     }
 
-    if (parsed.data.outletId) {
-      const [outletRow] = await db
-        .select()
-        .from(outlets)
-        .where(
-          and(
-            eq(outlets.id, parsed.data.outletId),
-            eq(outlets.organizationId, parsed.data.organizationId),
-          ),
-        );
+    if (outletId) {
+      const [outletRow] = outletRows;
       if (!outletRow || outletRow.status !== "active") {
         return c.json({
           active: false,
@@ -1140,16 +1369,8 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       }
     }
 
-    if (parsed.data.serviceInstanceId) {
-      const [svcRow] = await db
-        .select()
-        .from(serviceInstances)
-        .where(
-          and(
-            eq(serviceInstances.id, parsed.data.serviceInstanceId),
-            eq(serviceInstances.organizationId, parsed.data.organizationId),
-          ),
-        );
+    if (serviceInstanceId) {
+      const [svcRow] = svcRows;
       if (!svcRow || svcRow.status !== "active") {
         return c.json({
           active: false,
@@ -1160,15 +1381,12 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       }
     }
 
-    const assignments = await getUserRoleAssignments(
-      parsed.data.userId,
-      parsed.data.organizationId,
-    );
+    const assignments = roleRows.map(mapRoleRow);
     const result = evaluateRoleAccess({
       assignments,
-      organizationId: parsed.data.organizationId,
-      outletId: parsed.data.outletId ?? undefined,
-      serviceInstanceId: parsed.data.serviceInstanceId ?? undefined,
+      organizationId,
+      outletId: outletId ?? undefined,
+      serviceInstanceId: serviceInstanceId ?? undefined,
       allowedRoles: parsed.data.allowedRoles,
       requiredPermission: parsed.data.requiredPermission,
     });
@@ -1179,7 +1397,7 @@ export function createIdentityApp(options: CreateIdentityAppOptions) {
       permissions: result.matchedAssignment?.permissions ?? [],
       reason: result.reason,
       ...(result.allowed
-        ? await getWorkspaceFeatures(db, parsed.data.organizationId, parsed.data.outletId)
+        ? await getWorkspaceFeatures(db, organizationId, outletId)
         : {}),
     });
   });
