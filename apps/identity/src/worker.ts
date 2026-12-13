@@ -37,9 +37,20 @@ type CachedWorkerRuntime = {
   qaMailbox: QaMailbox | undefined;
   client: ReturnType<typeof createIdentityDb>["client"];
   app: ReturnType<typeof createIdentityApp>;
+  inFlight: number;
+  retired: boolean;
 };
 
 let cachedRuntime: CachedWorkerRuntime | null = null;
+
+async function closeRuntimeIfDrained(runtime: CachedWorkerRuntime): Promise<void> {
+  if (!runtime.retired || runtime.inFlight > 0) return;
+  try {
+    await runtime.client.close();
+  } catch {
+    // Ignore close failures on stale runtime eviction.
+  }
+}
 
 async function computeEnvFingerprint(env: WorkerEnv): Promise<string> {
   const payload = JSON.stringify([
@@ -75,10 +86,10 @@ async function computeEnvFingerprint(env: WorkerEnv): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function getOrCreateWorkerRuntime(env: WorkerEnv): Promise<ReturnType<typeof createIdentityApp>> {
+async function getOrCreateWorkerRuntime(env: WorkerEnv): Promise<CachedWorkerRuntime> {
   const fingerprint = await computeEnvFingerprint(env);
   if (cachedRuntime && cachedRuntime.fingerprint === fingerprint && cachedRuntime.qaMailbox === env.QA_MAILBOX) {
-    return cachedRuntime.app;
+    return cachedRuntime;
   }
 
   const portal = getPortalConfig(
@@ -137,15 +148,20 @@ async function getOrCreateWorkerRuntime(env: WorkerEnv): Promise<ReturnType<type
   });
 
   const previous = cachedRuntime;
-  cachedRuntime = { fingerprint, qaMailbox: env.QA_MAILBOX, client, app };
+  const next: CachedWorkerRuntime = {
+    fingerprint,
+    qaMailbox: env.QA_MAILBOX,
+    client,
+    app,
+    inFlight: 0,
+    retired: false,
+  };
+  cachedRuntime = next;
   if (previous) {
-    try {
-      await previous.client.close();
-    } catch {
-      // Ignore close failures on stale runtime eviction.
-    }
+    previous.retired = true;
+    await closeRuntimeIfDrained(previous);
   }
-  return app;
+  return next;
 }
 
 export default {
@@ -153,24 +169,30 @@ export default {
     if (!env.DATABASE_URL || !env.DATABASE_AUTH_TOKEN || !env.BETTER_AUTH_SECRET || !env.BETTER_AUTH_URL || !env.PORTAL_REDIRECT_URI) {
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
     }
-    let app: ReturnType<typeof createIdentityApp>;
+    let runtime: CachedWorkerRuntime;
     try {
-      app = await getOrCreateWorkerRuntime(env);
+      runtime = await getOrCreateWorkerRuntime(env);
     } catch {
       console.error("IDENTITY_WORKER_CONFIG_ERROR");
       return Response.json({ ok: false, service: "tampiloka-identity" }, { status: 503 });
     }
-    // Cloudflare sets the connecting IP on direct ingress. Same-zone Worker
-    // subrequests can change that value through their x-real-ip header.
-    const clientIp = "cf" in request && request.cf && !request.headers.has("cf-worker")
-      ? request.headers.get(CLOUDFLARE_CLIENT_IP_HEADER)
-      : null;
-    if (!clientIp && request.headers.has(CLOUDFLARE_CLIENT_IP_HEADER)) {
-      const headers = new Headers(request.headers);
-      headers.delete(CLOUDFLARE_CLIENT_IP_HEADER);
-      return app.fetch(new Request(request, { headers }));
+    runtime.inFlight += 1;
+    try {
+      // Cloudflare sets the connecting IP on direct ingress. Same-zone Worker
+      // subrequests can change that value through their x-real-ip header.
+      const clientIp = "cf" in request && request.cf && !request.headers.has("cf-worker")
+        ? request.headers.get(CLOUDFLARE_CLIENT_IP_HEADER)
+        : null;
+      if (!clientIp && request.headers.has(CLOUDFLARE_CLIENT_IP_HEADER)) {
+        const headers = new Headers(request.headers);
+        headers.delete(CLOUDFLARE_CLIENT_IP_HEADER);
+        return await runtime.app.fetch(new Request(request, { headers }));
+      }
+      return await runtime.app.fetch(request);
+    } finally {
+      runtime.inFlight -= 1;
+      await closeRuntimeIfDrained(runtime);
     }
-    return app.fetch(request);
   },
   async scheduled(controller: { cron: string; scheduledTime?: number }, env: WorkerEnv) {
     const options = nativeDeliveryOptions(env);

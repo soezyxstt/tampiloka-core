@@ -109,8 +109,8 @@ function decodeBase64Bounded(input: string, maxBytes: number): Uint8Array | null
 
     if (qCount === 4) {
       // Reject non-zero trailing pad bits (non-canonical base64).
-      if (qPad === 1 && (quartet & 0x3) !== 0) return null;
-      if (qPad === 2 && (quartet & 0xf) !== 0) return null;
+      if (qPad === 1 && ((quartet >> 6) & 0x3) !== 0) return null;
+      if (qPad === 2 && ((quartet >> 12) & 0xf) !== 0) return null;
 
       bytes[outIndex++] = (quartet >> 16) & 0xff;
       if (qPad < 2) bytes[outIndex++] = (quartet >> 8) & 0xff;
@@ -152,7 +152,11 @@ function hasValidImageMagicBytes(
 
 const FeedbackScreenshotSchema = z.object({
   mimeType: z.enum(["image/png", "image/jpeg"]),
-  dataBase64: z.string().min(16).max(maxBase64InputLength),
+  dataBase64: z
+    .string()
+    .min(16)
+    .max(maxBase64InputLength)
+    .transform((value) => value.replace(/[\t\n\r ]+/g, "")),
 }).superRefine(({ mimeType, dataBase64 }, context) => {
   const bytes = decodeBase64Bounded(dataBase64, FEEDBACK_SCREENSHOT_MAX_BYTES);
   if (bytes && hasValidImageMagicBytes(mimeType, bytes)) return;

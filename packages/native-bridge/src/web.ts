@@ -7,6 +7,9 @@ export function createWebBridge(): NativeBridge {
     platform: "web",
     storage: {
       async get(key) {
+        if (memoryStore.has(key)) {
+          return memoryStore.get(key) ?? null;
+        }
         try {
           if (typeof globalThis.localStorage !== "undefined") {
             return globalThis.localStorage.getItem(key);
@@ -14,12 +17,13 @@ export function createWebBridge(): NativeBridge {
         } catch {
           // Fall back to per-instance memory store when localStorage is blocked.
         }
-        return memoryStore.get(key) ?? null;
+        return null;
       },
       async set(key, value) {
         try {
           if (typeof globalThis.localStorage !== "undefined") {
             globalThis.localStorage.setItem(key, value);
+            memoryStore.delete(key);
             return;
           }
         } catch {

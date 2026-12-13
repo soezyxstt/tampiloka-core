@@ -21,6 +21,7 @@ type CachedFeatures = {
 };
 
 const featuresCacheByDb = new WeakMap<IdentityDb, Map<string, CachedFeatures>>();
+const featuresGenerationByDb = new WeakMap<IdentityDb, number>();
 
 function getDbCache(db: IdentityDb): Map<string, CachedFeatures> {
   let cache = featuresCacheByDb.get(db);
@@ -32,6 +33,7 @@ function getDbCache(db: IdentityDb): Map<string, CachedFeatures> {
 }
 
 export function invalidateWorkspaceFeaturesCache(db: IdentityDb, organizationId: string): void {
+  featuresGenerationByDb.set(db, (featuresGenerationByDb.get(db) ?? 0) + 1);
   const cache = featuresCacheByDb.get(db);
   if (!cache) return;
   const prefix = `${organizationId}:`;
@@ -53,6 +55,8 @@ export async function getWorkspaceFeatures(
     return cached.value;
   }
 
+  const generationBefore = featuresGenerationByDb.get(db) ?? 0;
+
   const [organization, outlet, geofences] = await Promise.all([
     db.select({ code: organizationEntitlements.code, enabled: organizationEntitlements.enabled })
       .from(organizationEntitlements).where(eq(organizationEntitlements.organizationId, organizationId)),
@@ -72,10 +76,12 @@ export async function getWorkspaceFeatures(
     geofence: geofences[0] ?? null,
   };
 
-  if (cache.size >= FEATURES_CACHE_MAX_ENTRIES) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
+  if ((featuresGenerationByDb.get(db) ?? 0) === generationBefore) {
+    if (cache.size >= FEATURES_CACHE_MAX_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, { value, expiresAt: Date.now() + FEATURES_CACHE_TTL_MS });
   }
-  cache.set(cacheKey, { value, expiresAt: now + FEATURES_CACHE_TTL_MS });
   return value;
 }

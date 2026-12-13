@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import type { IdentityDb } from "./db/index.js";
 import { serviceDomains, serviceInstances } from "./db/schema.js";
 
@@ -35,14 +35,12 @@ export async function serviceHostnameIsClaimed(
   const [domain] = await db.select({ serviceId: serviceDomains.serviceInstanceId })
     .from(serviceDomains).where(eq(serviceDomains.hostname, hostname));
   if (domain) return domain.serviceId !== serviceId;
-  // Backward-compatibility check limited to legacy service_instances rows that
-  // have no maintained row in service_domains (indexed via service_domains_instance_idx).
+  // Backward-compatibility check for legacy service_instances rows whose
+  // baseUrl hostname may not yet have a corresponding row in service_domains
+  // (even if unrelated alias domains were later added for the same service).
   const legacy = await db.select({ id: serviceInstances.id, url: serviceInstances.baseUrl })
     .from(serviceInstances)
-    .where(and(
-      ne(serviceInstances.id, serviceId),
-      sql`NOT EXISTS (SELECT 1 FROM service_domains WHERE service_domains.service_instance_id = ${serviceInstances.id})`,
-    ));
+    .where(ne(serviceInstances.id, serviceId));
   return legacy.some((row) => serviceHostname(row.url, true) === hostname);
 }
 
